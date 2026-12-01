@@ -1,3 +1,5 @@
+<p align="center"><img src="branding/social.png" alt="DesignCodec" width="900"></p>
+
 <div dir="rtl">
 
 # DesignCodec | ديزاين كوديك

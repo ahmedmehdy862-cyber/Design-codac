@@ -47,9 +47,13 @@ EOF
     -static -w
   echo "  shell dll: $(du -h $OUT/DesignCodecShell.dll | cut -f1)"
 
+  # app icon resource
+  $TRIPLE-windres src/win/appicon.rc -O coff -o build/appicon-$ARCH.res
+
   # converter
   $TRIPLE-clang++ -std=c++17 -O2 -municode -o $OUT/DesignCodecConverter.exe \
     src/win/converter/converter.cpp \
+    build/appicon-$ARCH.res \
     src/common/bitmap.cpp src/common/psdthumb.cpp src/common/psdcomp.cpp \
     src/common/epsprev.cpp src/common/svgdec.cpp src/common/aipdf.cpp \
     src/common/psdwrite.cpp src/common/imgdec.cpp \
@@ -65,6 +69,7 @@ EOF
   # installer / uninstaller (same binary, name decides)
   $TRIPLE-clang++ -std=c++17 -O2 -municode -o $OUT/Install-DesignCodec.exe \
     src/win/register/register.cpp \
+    build/appicon-$ARCH.res \
     -lshell32 -lshlwapi -luser32 -ladvapi32 -static -w
   cp $OUT/Install-DesignCodec.exe $OUT/Uninstall-DesignCodec.exe
 
