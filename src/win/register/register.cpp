@@ -1,0 +1,206 @@
+// DesignCodec installer/uninstaller (per-user, no admin required).
+//
+// Install once: copies the binaries to %LocalAppData%\DesignCodec (a permanent
+// home, so the downloaded/extracted folder can be deleted afterwards) and
+// registers the thumbnail provider + context-menu verbs under
+// HKCU\Software\Classes. Registration survives restarts automatically; nothing
+// needs to run at logon and no service or startup entry is created.
+//
+// Uninstall: removes the registry entries and deletes the permanent files
+// (files still loaded by Explorer are scheduled for deletion on reboot).
+//
+// Run as Install-DesignCodec.exe / Uninstall-DesignCodec.exe.
+#include <windows.h>
+#include <shlwapi.h>
+#include <shlobj.h>
+#include <string>
+
+// {7C4A9E21-6B3D-4F58-9A2E-1D8C5B0F3E47} - must match shell.cpp
+static const wchar_t* kClsid = L"{7C4A9E21-6B3D-4F58-9A2E-1D8C5B0F3E47}";
+static const wchar_t* kThumbnailHandlerKey = L"{E357FCCD-A995-4576-B01F-234630154E96}";
+static const wchar_t* kExts[] = { L".psd", L".psb", L".ai", L".eps", L".svg" };
+
+static std::wstring moduleDir() {
+    wchar_t path[MAX_PATH] = {};
+    GetModuleFileNameW(nullptr, path, MAX_PATH);
+    std::wstring dir = path;
+    size_t p = dir.find_last_of(L"\\/");
+    if (p != std::wstring::npos) dir.erase(p + 1);
+    return dir;
+}
+
+static std::wstring installDir() {
+    wchar_t base[MAX_PATH] = {};
+    DWORD n = GetEnvironmentVariableW(L"LOCALAPPDATA", base, MAX_PATH);
+    if (n == 0 || n >= MAX_PATH) wcscpy_s(base, L"C:\\DesignCodec");
+    return std::wstring(base) + L"\\DesignCodec\\";
+}
+
+static bool setRegString(HKEY root, const std::wstring& subkey, const wchar_t* value, const std::wstring& data) {
+    HKEY h = nullptr;
+    if (RegCreateKeyExW(root, subkey.c_str(), 0, nullptr, 0, KEY_WRITE, nullptr, &h, nullptr) != ERROR_SUCCESS)
+        return false;
+    LONG r = RegSetValueExW(h, value, 0, REG_SZ, (const BYTE*)data.c_str(),
+                          (DWORD)((data.size() + 1) * sizeof(wchar_t)));
+    RegCloseKey(h);
+    return r == ERROR_SUCCESS;
+}
+
+static void deleteTree(HKEY root, const std::wstring& subkey) {
+    SHDeleteKeyW(root, subkey.c_str());
+}
+
+// Copy one file to the install dir. If the target is locked (e.g. the shell
+// DLL is loaded in Explorer during an upgrade), schedule the replace for the
+// next reboot and report that through needsReboot.
+static bool copyToInstall(const std::wstring& src, const std::wstring& dst, bool& needsReboot) {
+    if (GetFileAttributesW(src.c_str()) == INVALID_FILE_ATTRIBUTES) return false;
+    if (CopyFileW(src.c_str(), dst.c_str(), FALSE)) return true;
+    if (GetLastError() == ERROR_ACCESS_DENIED || GetLastError() == ERROR_SHARING_VIOLATION) {
+        if (MoveFileExW(src.c_str(), dst.c_str(),
+                        MOVEFILE_REPLACE_EXISTING | MOVEFILE_DELAY_UNTIL_REBOOT | MOVEFILE_COPY_ALLOWED)) {
+            needsReboot = true;
+            return true;
+        }
+    }
+    return false;
+}
+
+// Delete a file now, or schedule deletion on reboot when it is locked.
+static void deleteOrSchedule(const std::wstring& path) {
+    if (GetFileAttributesW(path.c_str()) == INVALID_FILE_ATTRIBUTES) return;
+    if (!DeleteFileW(path.c_str()))
+        MoveFileExW(path.c_str(), nullptr, MOVEFILE_DELAY_UNTIL_REBOOT);
+}
+
+static bool install(bool& needsReboot) {
+    std::wstring src = moduleDir();
+    std::wstring dst = installDir();
+    std::wstring srcDll = src + L"DesignCodecShell.dll";
+    if (GetFileAttributesW(srcDll.c_str()) == INVALID_FILE_ATTRIBUTES) {
+        MessageBoxW(nullptr, L"ملف DesignCodecShell.dll غير موجود بجانب المثبّت.", L"DesignCodec", MB_ICONERROR);
+        return false;
+    }
+
+    // 1) permanent home (same folder is fine when already running from there)
+    CreateDirectoryW(dst.c_str(), nullptr);
+    if (_wcsicmp(src.c_str(), dst.c_str()) != 0) {
+        wchar_t self[MAX_PATH] = {};
+        GetModuleFileNameW(nullptr, self, MAX_PATH);
+        copyToInstall(srcDll, dst + L"DesignCodecShell.dll", needsReboot);
+        copyToInstall(src + L"DesignCodecConverter.exe", dst + L"DesignCodecConverter.exe", needsReboot);
+        copyToInstall(src + L"pdfium.dll", dst + L"pdfium.dll", needsReboot); // optional (AI support)
+        copyToInstall(self, dst + L"Uninstall-DesignCodec.exe", needsReboot); // same binary, name triggers uninstall
+    }
+
+    std::wstring dll = dst + L"DesignCodecShell.dll";
+    std::wstring conv = dst + L"DesignCodecConverter.exe";
+    const wchar_t* classes = L"Software\\Classes\\";
+
+    // 2) CLSID registration (per-user) pointing at the permanent copy
+    setRegString(HKEY_CURRENT_USER, std::wstring(classes) + L"CLSID\\" + kClsid, nullptr, L"DesignCodec Thumbnail Provider");
+    setRegString(HKEY_CURRENT_USER, std::wstring(classes) + L"CLSID\\" + kClsid + L"\\InprocServer32", nullptr, dll);
+    setRegString(HKEY_CURRENT_USER, std::wstring(classes) + L"CLSID\\" + kClsid + L"\\InprocServer32", L"ThreadingModel", L"Apartment");
+
+    // 3) thumbnail handler per extension
+    for (const wchar_t* ext : kExts) {
+        setRegString(HKEY_CURRENT_USER,
+            std::wstring(classes) + ext + L"\\shellex\\" + kThumbnailHandlerKey, nullptr, kClsid);
+    }
+
+    // 4) context-menu convert verbs
+    if (GetFileAttributesW(conv.c_str()) != INVALID_FILE_ATTRIBUTES) {
+        struct Verb { const wchar_t* key; const wchar_t* label; const wchar_t* args; };
+        const Verb verbs[] = {
+            { L"DesignCodecConvertPng", L"تحويل إلى PNG (DesignCodec)", L" -to png" },
+            { L"DesignCodecConvertJpg", L"تحويل إلى JPG (DesignCodec)", L" -to jpg" },
+            { L"DesignCodecConvertPsd", L"تحويل إلى PSD (DesignCodec)", L" -to psd" },
+            { L"DesignCodecConvertPdf", L"تحويل إلى PDF (DesignCodec)", L" -to pdf" },
+        };
+        const wchar_t* verbExts[] = { L".psd", L".psb", L".ai", L".eps", L".svg",
+                                      L".png", L".jpg", L".jpeg", L".bmp", L".tiff", L".tif", L".tga", L".gif" };
+        for (const wchar_t* ext : verbExts) {
+            for (const Verb& v : verbs) {
+                std::wstring base = std::wstring(classes) + L"SystemFileAssociations\\" + ext + L"\\shell\\" + v.key;
+                setRegString(HKEY_CURRENT_USER, base, nullptr, v.label);
+                setRegString(HKEY_CURRENT_USER, base + L"\\command", nullptr,
+                             L"\"" + conv + L"\" \"%1\"" + v.args);
+            }
+        }
+    }
+
+    // 5) tell the shell to refresh icons/associations
+    SHChangeNotify(SHCNE_ASSOCCHANGED, SHCNF_IDLIST, nullptr, nullptr);
+    return true;
+}
+
+static void uninstall(bool& filesPending) {
+    const wchar_t* classes = L"Software\\Classes\\";
+    const wchar_t* verbKeys[] = { L"DesignCodecConvertPng", L"DesignCodecConvertJpg",
+                                  L"DesignCodecConvertPsd", L"DesignCodecConvertPdf" };
+    const wchar_t* verbExts[] = { L".psd", L".psb", L".ai", L".eps", L".svg",
+                                  L".png", L".jpg", L".jpeg", L".bmp", L".tiff", L".tif", L".tga", L".gif" };
+    for (const wchar_t* ext : kExts)
+        deleteTree(HKEY_CURRENT_USER, std::wstring(classes) + ext + L"\\shellex\\" + kThumbnailHandlerKey);
+    for (const wchar_t* ext : verbExts)
+        for (const wchar_t* vk : verbKeys)
+            deleteTree(HKEY_CURRENT_USER, std::wstring(classes) + L"SystemFileAssociations\\" + ext + L"\\shell\\" + vk);
+    deleteTree(HKEY_CURRENT_USER, std::wstring(classes) + L"CLSID\\" + kClsid);
+    SHChangeNotify(SHCNE_ASSOCCHANGED, SHCNF_IDLIST, nullptr, nullptr);
+
+    // remove permanent files (locked ones go away on next reboot)
+    std::wstring dst = installDir();
+    deleteOrSchedule(dst + L"DesignCodecShell.dll");
+    deleteOrSchedule(dst + L"DesignCodecConverter.exe");
+    deleteOrSchedule(dst + L"pdfium.dll");
+    if (GetFileAttributesW((dst + L"DesignCodecShell.dll").c_str()) != INVALID_FILE_ATTRIBUTES)
+        filesPending = true;
+    RemoveDirectoryW(dst.c_str()); // succeeds only once empty
+}
+
+static void offerExplorerRestart() {
+    int r = MessageBoxW(nullptr,
+        L"تم. لكي تظهر المعاينات فوراً يُفضّل إعادة تشغيل مستكشف ويندوز (أو تسجيل الخروج والدخول).\n\nإعادة تشغيل المستكشف الآن؟",
+        L"DesignCodec", MB_YESNO | MB_ICONQUESTION);
+    if (r == IDYES) {
+        system("taskkill /f /im explorer.exe >nul 2>&1");
+        Sleep(800);
+        ShellExecuteW(nullptr, L"open", L"explorer.exe", nullptr, nullptr, SW_SHOW);
+    }
+}
+
+int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int) {
+    wchar_t self[MAX_PATH] = {};
+    GetModuleFileNameW(nullptr, self, MAX_PATH);
+    std::wstring name = self;
+    for (auto& c : name) c = towlower(c);
+    bool isUninstall = name.find(L"uninstall") != std::wstring::npos ||
+                       wcsstr(GetCommandLineW(), L"--uninstall") != nullptr;
+
+    if (isUninstall) {
+        bool filesPending = false;
+        uninstall(filesPending);
+        MessageBoxW(nullptr,
+            filesPending
+                ? L"تمت إزالة DesignCodec من حسابك. بعض الملفات محجوزة من المستكشف وستُحذف تلقائياً بعد إعادة تشغيل الجهاز."
+                : L"تمت إزالة DesignCodec من حسابك بالكامل.",
+            L"DesignCodec", MB_ICONINFORMATION);
+        offerExplorerRestart();
+        return 0;
+    }
+
+    bool needsReboot = false;
+    if (install(needsReboot)) {
+        std::wstring msg =
+            L"تم تثبيت DesignCodec لحسابك فقط (بدون صلاحيات مسؤول).\n\n"
+            L"الصيغ: PSD, PSB, AI, EPS, SVG — المعاينات في مستكشف الملفات، والتحويل من قائمة كليك يمين.\n\n"
+            L"نُسخت ملفات البرنامج إلى مجلد دائم:\n" + installDir() +
+            L"\nيمكنك حذف مجلد التحميل الآن، وسيستمر البرنامج في العمل بعد كل إعادة تشغيل تلقائياً.";
+        if (needsReboot)
+            msg += L"\n\n(كان هناك إصدار سابق قيد الاستخدام؛ سيُستبدل بعد إعادة تشغيل الجهاز مرة واحدة.)";
+        MessageBoxW(nullptr, msg.c_str(), L"DesignCodec", MB_ICONINFORMATION);
+        offerExplorerRestart();
+        return 0;
+    }
+    return 1;
+}

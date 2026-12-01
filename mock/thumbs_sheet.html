@@ -1,0 +1,68 @@
+<!DOCTYPE html>
+<html lang="ar" dir="rtl">
+<head>
+<meta charset="utf-8">
+<style>
+  * { margin:0; padding:0; box-sizing:border-box; font-family:'Segoe UI',Tahoma,sans-serif; }
+  body { background:#0f1115; color:#e8eaf0; width:1080px; padding:28px 32px; }
+  h1 { font-size:26px; font-weight:600; margin-bottom:4px; }
+  .sub { color:#9aa0ab; font-size:14px; margin-bottom:22px; }
+  table { border-collapse:collapse; width:100%; }
+  th { color:#9aa0ab; font-weight:500; font-size:13px; padding:6px 0 10px; }
+  td { padding:10px 0; vertical-align:middle; }
+  tr.row td { border-top:1px solid #262a33; }
+  .fmt { font-size:17px; font-weight:600; }
+  .file { color:#9aa0ab; font-size:12px; direction:ltr; text-align:right; }
+  .cell { width:300px; }
+  .checker {
+    display:inline-block; padding:6px; border-radius:8px; border:1px solid #2c313c;
+    background: conic-gradient(#3a3f4a 25%, #2b2f38 0 50%, #3a3f4a 0 75%, #2b2f38 0) 0 0/16px 16px;
+    line-height:0;
+  }
+  .checker img { display:block; image-rendering:auto; }
+  .foot { margin-top:20px; padding:12px 16px; background:#181c24; border:1px solid #2c313c; border-radius:10px; font-size:13.5px; color:#c9cdd6; line-height:1.8; }
+  .ok { color:#6fd39a; }
+</style>
+</head>
+<body>
+  <h1>المعاينة من لينكس — مخرجات حقيقية من مفكك DesignCodec</h1>
+  <div class="sub">كل مصغّرة أدناه فُكّت فعلاً على لينكس بنفس كود البرنامج، بثلاثة أحجام (256 / 96 / 48 بكسل)</div>
+  <table>
+    <tr><th style="text-align:right">الصيغة</th><th>256px</th><th>96px</th><th>48px</th></tr>
+    <tr class="row">
+      <td><div class="fmt">PSD</div><div class="file">im.psd</div></td>
+      <td class="cell"><span class="checker"><img src="../out/thumbs/psd_256.png"></span></td>
+      <td><span class="checker"><img src="../out/thumbs/psd_96.png"></span></td>
+      <td><span class="checker"><img src="../out/thumbs/psd_48.png"></span></td>
+    </tr>
+    <tr class="row">
+      <td><div class="fmt">PSB</div><div class="file">im.psb</div></td>
+      <td class="cell"><span class="checker"><img src="../out/thumbs/psb_256.png"></span></td>
+      <td><span class="checker"><img src="../out/thumbs/psb_96.png"></span></td>
+      <td><span class="checker"><img src="../out/thumbs/psb_48.png"></span></td>
+    </tr>
+    <tr class="row">
+      <td><div class="fmt">AI</div><div class="file">test.ai</div></td>
+      <td class="cell"><span class="checker"><img src="../out/thumbs/ai_256.png"></span></td>
+      <td><span class="checker"><img src="../out/thumbs/ai_96.png"></span></td>
+      <td><span class="checker"><img src="../out/thumbs/ai_48.png"></span></td>
+    </tr>
+    <tr class="row">
+      <td><div class="fmt">EPS</div><div class="file">test.eps</div></td>
+      <td class="cell"><span class="checker"><img src="../out/thumbs/eps_256.png"></span></td>
+      <td><span class="checker"><img src="../out/thumbs/eps_96.png"></span></td>
+      <td><span class="checker"><img src="../out/thumbs/eps_48.png"></span></td>
+    </tr>
+    <tr class="row">
+      <td><div class="fmt">SVG</div><div class="file">test.svg</div></td>
+      <td class="cell"><span class="checker"><img src="../out/thumbs/svg_256.png"></span></td>
+      <td><span class="checker"><img src="../out/thumbs/svg_96.png"></span></td>
+      <td><span class="checker"><img src="../out/thumbs/svg_48.png"></span></td>
+    </tr>
+  </table>
+  <div class="foot">
+    <span class="ok">✔</span> هذه ليست رسمة ولا محاكاة — كل صورة هي خرج فعلي لعملية فك الترميز على لينكس.
+    ملفات EPS القديمة بدون معاينة مدمجة تحتاج إضافة Ghostscript (خطوة لاحقة بعد فتح الكود للعموم).
+  </div>
+</body>
+</html>

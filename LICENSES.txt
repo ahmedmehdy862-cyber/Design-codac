@@ -1,0 +1,25 @@
+DesignCodec - third-party licenses
+==================================
+
+DesignCodec itself: written for Ahmed Mahdy, free to use and modify.
+
+Bundled libraries:
+
+1. psd_sdk (Molecular Matters GmbH) - PSD/PSB parsing
+   BSD 2-Clause License
+   https://github.com/MolecularMatters/psd_sdk
+
+2. lunasvg (sammycage) + plutovg - SVG rendering
+   MIT License
+   https://github.com/sammycage/lunasvg
+
+3. PDFium (Google / Foxit) - PDF-based AI rendering, ships as pdfium.dll
+   BSD 3-Clause License
+   https://pdfium.googlesource.com/pdfium/
+
+4. Windows Imaging Component (WIC) - part of Windows, used for JPEG/TIFF
+   decode and PNG/JPEG/BMP/TIFF encode.
+
+EPS note: full PostScript EPS rendering requires Ghostscript (AGPL or
+commercial from Artifex) and is intentionally NOT bundled. This build shows
+EPS files through their embedded preview image only.

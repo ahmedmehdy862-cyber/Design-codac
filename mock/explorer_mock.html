@@ -1,0 +1,84 @@
+<!DOCTYPE html>
+<html lang="ar" dir="rtl">
+<head>
+<meta charset="utf-8">
+<style>
+  * { margin:0; padding:0; box-sizing:border-box; font-family:'Segoe UI',Tahoma,sans-serif; }
+  body { background:#1f1f1f; width:1180px; height:780px; padding:14px; }
+  .tag {
+    position:absolute; top:16px; left:18px; z-index:50;
+    background:#7a2e2e; color:#ffd9d9; border:1px solid #a65353;
+    font-size:12.5px; padding:7px 12px; border-radius:8px; max-width:340px; line-height:1.6;
+  }
+  .win { background:#202020; border:1px solid #3c3c3c; border-radius:10px; overflow:hidden; height:750px; }
+  .titlebar { height:42px; display:flex; align-items:center; gap:10px; padding:0 14px; background:#2b2b2b; color:#e8e8e8; font-size:13px; }
+  .titlebar .dot { width:12px; height:12px; border-radius:50%; }
+  .toolbar { height:48px; display:flex; align-items:center; gap:18px; padding:0 16px; background:#252525; color:#cfcfcf; font-size:13px; border-bottom:1px solid #333; }
+  .crumb { height:40px; display:flex; align-items:center; gap:8px; padding:0 16px; background:#252525; color:#bdbdbd; font-size:12.5px; border-bottom:1px solid #333; }
+  .body { display:flex; height:620px; }
+  .side { width:190px; background:#252525; border-left:1px solid #333; padding:14px 10px; color:#cfcfcf; font-size:12.5px; }
+  .side div { padding:7px 10px; border-radius:6px; }
+  .side .on { background:#3a3a3a; }
+  .main { flex:1; padding:22px 26px; position:relative; background:#202020; }
+  .grid { display:flex; flex-wrap:wrap; gap:26px 30px; direction:ltr; }
+  .ico { width:150px; text-align:center; color:#e8e8e8; font-size:12.5px; }
+  .ico .thumb {
+    width:150px; height:150px; border-radius:6px; display:flex; align-items:center; justify-content:center;
+    background: conic-gradient(#454545 25%, #383838 0 50%, #454545 0 75%, #383838 0) 0 0/18px 18px;
+    border:1px solid #4a4a4a; overflow:hidden;
+  }
+  .ico .thumb img { max-width:146px; max-height:146px; }
+  .ico.sel .thumb { outline:2px solid #4aa3ff; background-color:rgba(74,163,255,.12); }
+  .ico .nm { margin-top:7px; direction:ltr; }
+  .ctx {
+    position:absolute; left:205px; top:215px; width:300px; background:#2c2c2c; border:1px solid #4a4a4a;
+    border-radius:8px; padding:6px; box-shadow:0 10px 34px rgba(0,0,0,.55); color:#e8e8e8; font-size:13px;
+  }
+  .ctx div { padding:8px 14px; border-radius:5px; white-space:nowrap; }
+  .ctx .hi { background:#3d3d3d; }
+  .ctx .sep { height:1px; background:#454545; margin:5px 8px; padding:0; }
+  .ctx .dc { color:#9fd0ff; }
+  .status { height:28px; display:flex; align-items:center; padding:0 14px; background:#252525; color:#9a9a9a; font-size:12px; border-top:1px solid #333; }
+</style>
+</head>
+<body>
+  <div class="tag">⚠️ محاكاة توضيحية مرسومة (ليست لقطة ويندوز حقيقية) — لكن المصغّرات نفسها مخرجات حقيقية من مفكك DesignCodec على لينكس، والشكل النهائي يتأكد على جهازك.</div>
+  <div class="win">
+    <div class="titlebar"><span style="font-size:15px">📁</span> ملفات التصميم — File Explorer</div>
+    <div class="toolbar">← → ↑ &nbsp;|&nbsp; هذا الكمبيوتر &nbsp;|&nbsp; عرض: أيقونات كبيرة جداً &nbsp;|&nbsp; فرز</div>
+    <div class="crumb">‹ هذا الكمبيوتر ‹ المستندات ‹ ملفات التصميم</div>
+    <div class="body">
+      <div class="side">
+        <div>الوصول السريع</div>
+        <div class="on">المستندات</div>
+        <div>الصور</div>
+        <div>التنزيلات</div>
+        <div>هذا الكمبيوتر</div>
+      </div>
+      <div class="main">
+        <div class="grid">
+          <div class="ico sel"><div class="thumb"><img src="../out/thumbs/psd_256.png"></div><div class="nm">im.psd</div></div>
+          <div class="ico"><div class="thumb"><img src="../out/thumbs/psb_256.png"></div><div class="nm">im.psb</div></div>
+          <div class="ico"><div class="thumb"><img src="../out/thumbs/ai_256.png"></div><div class="nm">test.ai</div></div>
+          <div class="ico"><div class="thumb"><img src="../out/thumbs/eps_256.png"></div><div class="nm">test.eps</div></div>
+          <div class="ico"><div class="thumb"><img src="../out/thumbs/svg_256.png"></div><div class="nm">test.svg</div></div>
+        </div>
+        <div class="ctx">
+          <div>فتح</div>
+          <div>فتح باستخدام</div>
+          <div class="sep"></div>
+          <div class="dc hi">تحويل إلى PNG (DesignCodec)</div>
+          <div class="dc">تحويل إلى JPG (DesignCodec)</div>
+          <div class="dc">تحويل إلى PSD (DesignCodec)</div>
+          <div class="dc">تحويل إلى PDF (DesignCodec)</div>
+          <div class="sep"></div>
+          <div>قص</div>
+          <div>نسخ</div>
+          <div>خصائص</div>
+        </div>
+      </div>
+    </div>
+    <div class="status">5 عناصر &nbsp;•&nbsp; عنصر واحد محدد &nbsp;•&nbsp; DesignCodec مثبّت</div>
+  </div>
+</body>
+</html>
