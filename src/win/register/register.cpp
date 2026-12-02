@@ -102,10 +102,15 @@ static bool install(bool& needsReboot) {
     setRegString(HKEY_CURRENT_USER, std::wstring(classes) + L"CLSID\\" + kClsid + L"\\InprocServer32", nullptr, dll);
     setRegString(HKEY_CURRENT_USER, std::wstring(classes) + L"CLSID\\" + kClsid + L"\\InprocServer32", L"ThreadingModel", L"Apartment");
 
-    // 3) thumbnail handler per extension
+    // 3) thumbnail handler per extension — register BOTH under the extension
+    // key and under SystemFileAssociations. The extension key alone is ignored
+    // by Explorer whenever the extension already has a ProgID (e.g. when
+    // Photoshop is installed), while SystemFileAssociations is always merged.
     for (const wchar_t* ext : kExts) {
         setRegString(HKEY_CURRENT_USER,
             std::wstring(classes) + ext + L"\\shellex\\" + kThumbnailHandlerKey, nullptr, kClsid);
+        setRegString(HKEY_CURRENT_USER,
+            std::wstring(classes) + L"SystemFileAssociations\\" + ext + L"\\shellex\\" + kThumbnailHandlerKey, nullptr, kClsid);
     }
 
     // 4) context-menu convert verbs
@@ -129,8 +134,11 @@ static bool install(bool& needsReboot) {
         }
     }
 
-    // 5) tell the shell to refresh icons/associations
+    // 5) tell the shell to refresh icons/associations and clear the stale
+    // icon/thumbnail cache so new handlers show up without a reboot
     SHChangeNotify(SHCNE_ASSOCCHANGED, SHCNF_IDLIST, nullptr, nullptr);
+    SHChangeNotify(SHCNE_UPDATEIMAGE | SHCNE_ASSOCCHANGED, SHCNF_IDLIST, nullptr, nullptr);
+    system("ie4uinit.exe -ClearIconCache >nul 2>&1");
     return true;
 }
 
@@ -140,8 +148,10 @@ static void uninstall(bool& filesPending) {
                                   L"DesignCodecConvertPsd", L"DesignCodecConvertPdf" };
     const wchar_t* verbExts[] = { L".psd", L".psb", L".ai", L".eps", L".svg",
                                   L".png", L".jpg", L".jpeg", L".bmp", L".tiff", L".tif", L".tga", L".gif" };
-    for (const wchar_t* ext : kExts)
+    for (const wchar_t* ext : kExts) {
         deleteTree(HKEY_CURRENT_USER, std::wstring(classes) + ext + L"\\shellex\\" + kThumbnailHandlerKey);
+        deleteTree(HKEY_CURRENT_USER, std::wstring(classes) + L"SystemFileAssociations\\" + ext + L"\\shellex\\" + kThumbnailHandlerKey);
+    }
     for (const wchar_t* ext : verbExts)
         for (const wchar_t* vk : verbKeys)
             deleteTree(HKEY_CURRENT_USER, std::wstring(classes) + L"SystemFileAssociations\\" + ext + L"\\shell\\" + vk);
