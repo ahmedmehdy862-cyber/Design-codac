@@ -25,6 +25,19 @@ static const wchar_t* kThumbnailHandlerKey = L"{E357FCCD-A995-4576-B01F-23463015
 static const wchar_t* kPreviewHandlerKey = L"{8895B1C6-B41F-4C1C-A562-0D564250836F}";
 static const wchar_t* kPrevHostAppId = L"{6D2B5079-2F0B-48DD-AB7F-97CEC514D30B}";
 static const wchar_t* kExts[] = { L".psd", L".psb", L".ai", L".eps", L".svg" };
+
+// RawiPreview managed bridge (PreviewBridgeShell.cs, compiled + registered via
+// regasm at install time). These CLSIDs and the extension list mirror the
+// original installer script so existing setups behave identically.
+static const wchar_t* kBridgeThumbClsid = L"{A7E4C912-3B8D-4F2A-91C4-7D8E5F204B11}";
+static const wchar_t* kBridgePreviewClsid = L"{B8F5D023-4C9E-4A3B-A2D5-8E9F60315C22}";
+static const wchar_t* kBridgeExts[] = {
+    L".psd", L".psb", L".ai", L".eps", L".pdf", L".svg", L".svgz",
+    L".png", L".jpg", L".jpeg", L".gif", L".bmp", L".tif", L".tiff", L".ico",
+    L".wmf", L".emf", L".webp", L".heic", L".heif", L".avif", L".jxl",
+    L".cdr", L".idml", L".indd", L".afdesign", L".sketch", L".fig",
+    L".xcf", L".dxf", L".dwg"
+};
 static bool g_allUsers = false; // true when running elevated: register machine-wide like the classic codec installers
 
 static std::wstring moduleDir() {
@@ -73,6 +86,18 @@ static void backupAndSet(HKEY root, const std::wstring& subkey, const std::wstri
         }
     }
     setRegString(root, subkey, nullptr, newVal);
+}
+
+// Delete a shellex default value only if it currently equals a given CLSID.
+static void removeBindingIf(HKEY root, const std::wstring& subkey, const std::wstring& clsid) {
+    HKEY h = nullptr;
+    if (RegOpenKeyExW(root, subkey.c_str(), 0, KEY_READ | KEY_SET_VALUE, &h) != ERROR_SUCCESS) return;
+    wchar_t cur[512] = {};
+    DWORD len = sizeof(cur);
+    if (RegQueryValueExW(h, nullptr, nullptr, nullptr, (LPBYTE)cur, &len) == ERROR_SUCCESS) {
+        if (_wcsicmp(cur, clsid.c_str()) == 0) RegDeleteValueW(h, nullptr);
+    }
+    RegCloseKey(h);
 }
 
 // Restore backed-up handler values on uninstall.
@@ -183,7 +208,7 @@ static HRESULT selfTest() {
     if (!inited && hr != RPC_E_CHANGED_MODE) return hr;
 
     CLSID clsid = {};
-    hr = CLSIDFromString(kClsid, &clsid);
+    hr = CLSIDFromString(kBridgeThumbClsid, &clsid);
     IThumbnailProvider* tp = nullptr;
     if (SUCCEEDED(hr))
         hr = CoCreateInstance(clsid, nullptr, CLSCTX_INPROC_SERVER,
@@ -244,9 +269,9 @@ static DWORD WINAPI selfTestThread(LPVOID) {
 static bool install(bool& needsReboot) {
     std::wstring src = moduleDir();
     std::wstring dst = installDir();
-    std::wstring srcDll = src + L"DesignCodecShell.dll";
+    std::wstring srcDll = src + L"DesignCodecConverter.exe";
     if (GetFileAttributesW(srcDll.c_str()) == INVALID_FILE_ATTRIBUTES) {
-        MessageBoxW(nullptr, L"ملف DesignCodecShell.dll غير موجود بجانب المثبّت.", L"DesignCodec", MB_ICONERROR);
+        MessageBoxW(nullptr, L"ملف DesignCodecConverter.exe غير موجود بجانب المثبّت.", L"DesignCodec", MB_ICONERROR);
         return false;
     }
 
@@ -255,7 +280,6 @@ static bool install(bool& needsReboot) {
     if (_wcsicmp(src.c_str(), dst.c_str()) != 0) {
         wchar_t self[MAX_PATH] = {};
         GetModuleFileNameW(nullptr, self, MAX_PATH);
-        copyToInstall(srcDll, dst + L"DesignCodecShell.dll", needsReboot);
         copyToInstall(src + L"DesignCodecConverter.exe", dst + L"DesignCodecConverter.exe", needsReboot);
         copyToInstall(src + L"pdfium.dll", dst + L"pdfium.dll", needsReboot); // optional (AI support)
         copyToInstall(self, dst + L"Uninstall-DesignCodec.exe", needsReboot); // same binary, name triggers uninstall
@@ -266,43 +290,105 @@ static bool install(bool& needsReboot) {
     const wchar_t* classes = scopeClasses();
     const HKEY root = scopeRoot();
 
-    // 2) CLSID registration (per-user) pointing at the permanent copy.
-    //    Thumbnail provider + preview-pane handler, both in the same DLL.
-    setRegString(root, std::wstring(classes) + L"CLSID\\" + kClsid, nullptr, L"DesignCodec Thumbnail Provider");
-    setRegString(root, std::wstring(classes) + L"CLSID\\" + kClsid + L"\\InprocServer32", nullptr, dll);
-    setRegString(root, std::wstring(classes) + L"CLSID\\" + kClsid + L"\\InprocServer32", L"ThreadingModel", L"Apartment");
-    setRegString(root, std::wstring(classes) + L"CLSID\\" + kPreviewClsid, nullptr, L"DesignCodec Preview Handler");
-    setRegString(root, std::wstring(classes) + L"CLSID\\" + kPreviewClsid, L"DisplayName", L"DesignCodec Preview Handler");
-    setRegString(root, std::wstring(classes) + L"CLSID\\" + kPreviewClsid, L"AppID", kPrevHostAppId);
-    setRegString(root, std::wstring(classes) + L"CLSID\\" + kPreviewClsid + L"\\InprocServer32", nullptr, dll);
-    setRegString(root, std::wstring(classes) + L"CLSID\\" + kPreviewClsid + L"\\InprocServer32", L"ThreadingModel", L"Apartment");
-    // list it as a known preview handler, and mark both handlers as approved
-    // shell extensions (some policies refuse unlisted ones)
-    setRegString(root,
-        L"Software\\Microsoft\\Windows\\CurrentVersion\\PreviewHandlers",
-        kPreviewClsid, L"DesignCodec Preview Handler");
-    setRegString(root,
-        L"Software\\Microsoft\\Windows\\CurrentVersion\\Shell Extensions\\Approved",
-        kClsid, L"DesignCodec Thumbnail Provider");
-    setRegString(root,
-        L"Software\\Microsoft\\Windows\\CurrentVersion\\Shell Extensions\\Approved",
-        kPreviewClsid, L"DesignCodec Preview Handler");
+    // 2) Copy the managed bridge source next to the binaries, compile it with
+    //    the framework's own csc.exe and register it via regasm /codebase -
+    //    the same steps the original RawiPreview installer script ran.
+    std::wstring csTarget = dst + L"PreviewBridgeShell.cs";
+    copyToInstall(src + L"PreviewBridgeShell.cs", csTarget, needsReboot);
 
-    // 3) thumbnail handler per extension — register BOTH under the extension
-    // key and under SystemFileAssociations. The extension key alone is ignored
-    // by Explorer whenever the extension already has a ProgID (e.g. when
-    // Photoshop is installed), while SystemFileAssociations is always merged.
-    for (const wchar_t* ext : kExts) {
-        backupAndSet(root, std::wstring(classes) + ext + L"\\shellex\\" + kThumbnailHandlerKey, kClsid);
-        backupAndSet(root, std::wstring(classes) + L"SystemFileAssociations\\" + ext + L"\\shellex\\" + kThumbnailHandlerKey, kClsid);
-        backupAndSet(root, std::wstring(classes) + ext + L"\\shellex\\" + kPreviewHandlerKey, kPreviewClsid);
-        backupAndSet(root, std::wstring(classes) + L"SystemFileAssociations\\" + ext + L"\\shellex\\" + kPreviewHandlerKey, kPreviewClsid);
-        std::wstring progid = progIdFor(ext);
-        if (!progid.empty()) {
-            backupAndSet(root, classes + progid + L"\\shellex\\" + kThumbnailHandlerKey, kClsid);
-            backupAndSet(root, classes + progid + L"\\shellex\\" + kPreviewHandlerKey, kPreviewClsid);
+    wchar_t fxRoot[MAX_PATH] = {};
+    DWORD fxn = GetEnvironmentVariableW(L"WINDIR", fxRoot, MAX_PATH);
+    if (fxn == 0 || fxn >= MAX_PATH) wcscpy_s(fxRoot, L"C:\\Windows");
+    std::wstring fxDir = std::wstring(fxRoot) + L"\\Microsoft.NET\\Framework64\\";
+    // find the newest v4.0* framework dir
+    std::wstring fxVer;
+    {
+        WIN32_FIND_DATAW fd = {};
+        HANDLE h = FindFirstFileW((fxDir + L"v4.0*").c_str(), &fd);
+        if (h != INVALID_HANDLE_VALUE) {
+            do {
+                if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)
+                    if (fd.cFileName[0] != L'.') fxVer = fd.cFileName;
+            } while (FindNextFileW(h, &fd));
+            FindClose(h);
         }
     }
+    std::wstring bridgeDll = dst + L"RawiPreviewShell.dll";
+    if (fxVer.empty()) {
+        MessageBoxW(nullptr, L".NET Framework 4.x (64-bit) غير موجود على هذا الجهاز.", L"DesignCodec", MB_ICONERROR);
+        return false;
+    }
+    std::wstring csc = fxDir + fxVer + L"\\csc.exe";
+    std::wstring regasm = fxDir + fxVer + L"\\regasm.exe";
+    std::wstring compileCmd = L"\"" + csc + L"\" /nologo /target:library /platform:x64 /optimize+ "
+        L"/out:\"" + bridgeDll + L"\" /reference:System.dll /reference:System.Drawing.dll "
+        L"/reference:System.Windows.Forms.dll \"" + csTarget + L"\"";
+    if (!runHidden(compileCmd.c_str(), 120000) || GetFileAttributesW(bridgeDll.c_str()) == INVALID_FILE_ATTRIBUTES) {
+        MessageBoxW(nullptr, L"فشل تجميع RawiPreviewShell.dll (csc.exe).", L"DesignCodec", MB_ICONERROR);
+        return false;
+    }
+    std::wstring regasmCmd = L"\"" + regasm + L"\" \"" + bridgeDll + L"\" /codebase /nologo";
+    if (!runHidden(regasmCmd.c_str(), 120000)) {
+        MessageBoxW(nullptr, L"فشل تسجيل RawiPreviewShell.dll (regasm.exe).", L"DesignCodec", MB_ICONERROR);
+        return false;
+    }
+
+    // 3) Handler metadata + bindings for the bridge, across extension keys,
+    //    SystemFileAssociations and the active ProgIDs, with backup of any
+    //    previous handlers (restored on uninstall).
+    setRegString(root, std::wstring(classes) + L"CLSID\\" + kBridgeThumbClsid, nullptr, L"RawiPreview Design Thumbnail Provider");
+    HKEY hT = nullptr;
+    if (RegCreateKeyExW(root, (std::wstring(classes) + L"CLSID\\" + kBridgeThumbClsid).c_str(), 0, nullptr, 0, KEY_WRITE, nullptr, &hT, nullptr) == ERROR_SUCCESS) {
+        DWORD one = 1;
+        RegSetValueExW(hT, L"DisableProcessIsolation", 0, REG_DWORD, (const BYTE*)&one, sizeof(one));
+        RegCloseKey(hT);
+    }
+    setRegString(root, std::wstring(classes) + L"CLSID\\" + kBridgePreviewClsid, nullptr, L"RawiPreview Design Preview Handler");
+    setRegString(root, std::wstring(classes) + L"CLSID\\" + kBridgePreviewClsid, L"DisplayName", L"RawiPreview Design Preview Handler");
+    setRegString(root, std::wstring(classes) + L"CLSID\\" + kBridgePreviewClsid, L"AppID", kPrevHostAppId);
+    setRegString(root, L"Software\\Microsoft\\Windows\\CurrentVersion\\PreviewHandlers",
+        kBridgePreviewClsid, L"RawiPreview Design Preview Handler");
+    setRegString(root, L"Software\\Microsoft\\Windows\\CurrentVersion\\Shell Extensions\\Approved",
+        kBridgeThumbClsid, L"RawiPreview Design Thumbnail Provider");
+    setRegString(root, L"Software\\Microsoft\\Windows\\CurrentVersion\\Shell Extensions\\Approved",
+        kBridgePreviewClsid, L"RawiPreview Design Preview Handler");
+
+    for (const wchar_t* ext : kBridgeExts) {
+        HKEY hExt = nullptr;
+        if (RegCreateKeyExW(root, (std::wstring(classes) + ext).c_str(), 0, nullptr, 0, KEY_WRITE, nullptr, &hExt, nullptr) == ERROR_SUCCESS) {
+            DWORD zero = 0;
+            RegSetValueExW(hExt, L"Treatment", 0, REG_DWORD, (const BYTE*)&zero, sizeof(zero));
+            RegCloseKey(hExt);
+        }
+        backupAndSet(root, std::wstring(classes) + ext + L"\\shellex\\" + kThumbnailHandlerKey, kBridgeThumbClsid);
+        backupAndSet(root, std::wstring(classes) + ext + L"\\shellex\\" + kPreviewHandlerKey, kBridgePreviewClsid);
+        backupAndSet(root, std::wstring(classes) + L"SystemFileAssociations\\" + ext + L"\\shellex\\" + kThumbnailHandlerKey, kBridgeThumbClsid);
+        backupAndSet(root, std::wstring(classes) + L"SystemFileAssociations\\" + ext + L"\\shellex\\" + kPreviewHandlerKey, kBridgePreviewClsid);
+        std::wstring progid = progIdFor(ext);
+        if (!progid.empty()) {
+            backupAndSet(root, classes + progid + L"\\shellex\\" + kThumbnailHandlerKey, kBridgeThumbClsid);
+            backupAndSet(root, classes + progid + L"\\shellex\\" + kPreviewHandlerKey, kBridgePreviewClsid);
+        }
+    }
+
+    // clean up any previous native-DLL registration (v0.5 and earlier):
+    // remove shellex bindings only where they still point at OUR old CLSIDs
+    for (const wchar_t* ext : kExts) {
+        std::wstring progid = progIdFor(ext);
+        const wchar_t* keys[] = { kThumbnailHandlerKey, kPreviewHandlerKey };
+        for (const wchar_t* k : keys) {
+            removeBindingIf(root, std::wstring(classes) + ext + L"\\shellex\\" + k, kClsid);
+            removeBindingIf(root, std::wstring(classes) + ext + L"\\shellex\\" + k, kPreviewClsid);
+            removeBindingIf(root, std::wstring(classes) + L"SystemFileAssociations\\" + ext + L"\\shellex\\" + k, kClsid);
+            removeBindingIf(root, std::wstring(classes) + L"SystemFileAssociations\\" + ext + L"\\shellex\\" + k, kPreviewClsid);
+            if (!progid.empty()) {
+                removeBindingIf(root, classes + progid + L"\\shellex\\" + k, kClsid);
+                removeBindingIf(root, classes + progid + L"\\shellex\\" + k, kPreviewClsid);
+            }
+        }
+    }
+    deleteTree(root, std::wstring(classes) + L"CLSID\\" + kClsid);
+    deleteTree(root, std::wstring(classes) + L"CLSID\\" + kPreviewClsid);
 
     // 4) context-menu convert verbs
     if (GetFileAttributesW(conv.c_str()) != INVALID_FILE_ATTRIBUTES) {
@@ -355,41 +441,64 @@ static void uninstall(bool& filesPending) {
                                   L"DesignCodecConvertPsd", L"DesignCodecConvertPdf" };
     const wchar_t* verbExts[] = { L".psd", L".psb", L".ai", L".eps", L".svg",
                                   L".png", L".jpg", L".jpeg", L".bmp", L".tiff", L".tif", L".tga", L".gif" };
-    restoreBackups();
-    for (const wchar_t* ext : kExts) {
-        deleteTree(root, std::wstring(classes) + ext + L"\\shellex\\" + kThumbnailHandlerKey);
-        deleteTree(root, std::wstring(classes) + ext + L"\\shellex\\" + kPreviewHandlerKey);
-        deleteTree(root, std::wstring(classes) + L"SystemFileAssociations\\" + ext + L"\\shellex\\" + kThumbnailHandlerKey);
-        deleteTree(root, std::wstring(classes) + L"SystemFileAssociations\\" + ext + L"\\shellex\\" + kPreviewHandlerKey);
+
+    // 1) remove only the bindings that point at OUR clsids
+    const wchar_t* ours[] = { kClsid, kPreviewClsid, kBridgeThumbClsid, kBridgePreviewClsid };
+    for (const wchar_t* ext : kBridgeExts) {
         std::wstring progid = progIdFor(ext);
-        if (!progid.empty()) {
-            deleteTree(root, classes + progid + L"\\shellex\\" + kThumbnailHandlerKey);
-            deleteTree(root, classes + progid + L"\\shellex\\" + kPreviewHandlerKey);
+        const wchar_t* handlers[] = { kThumbnailHandlerKey, kPreviewHandlerKey };
+        for (const wchar_t* hk : handlers) {
+            for (const wchar_t* c : ours) {
+                removeBindingIf(root, std::wstring(classes) + ext + L"\\shellex\\" + hk, c);
+                removeBindingIf(root, std::wstring(classes) + L"SystemFileAssociations\\" + ext + L"\\shellex\\" + hk, c);
+                if (!progid.empty())
+                    removeBindingIf(root, classes + progid + L"\\shellex\\" + hk, c);
+            }
         }
     }
-    deleteTree(root, std::wstring(classes) + L"CLSID\\" + kPreviewClsid);
-    {
-        HKEY hAp = nullptr;
-        if (RegOpenKeyExW(root, L"Software\\Microsoft\\Windows\\CurrentVersion\\Shell Extensions\\Approved", 0, KEY_SET_VALUE, &hAp) == ERROR_SUCCESS) {
-            RegDeleteValueW(hAp, kClsid);
-            RegDeleteValueW(hAp, kPreviewClsid);
-            RegCloseKey(hAp);
-        }
-    }
-    HKEY hPh = nullptr;
-    if (RegOpenKeyExW(HKEY_CURRENT_USER, L"Software\\Microsoft\\Windows\\CurrentVersion\\PreviewHandlers", 0, KEY_SET_VALUE, &hPh) == ERROR_SUCCESS) {
-        RegDeleteValueW(hPh, kPreviewClsid);
-        RegCloseKey(hPh);
-    }
+    // 2) give back whatever handlers were there before us
+    restoreBackups();
+    // 3) verbs + CLSIDs + approved/preview lists
     for (const wchar_t* ext : verbExts)
         for (const wchar_t* vk : verbKeys)
             deleteTree(root, std::wstring(classes) + L"SystemFileAssociations\\" + ext + L"\\shell\\" + vk);
-    deleteTree(root, std::wstring(classes) + L"CLSID\\" + kClsid);
+    for (const wchar_t* c : ours)
+        deleteTree(root, std::wstring(classes) + L"CLSID\\" + c);
+    {
+        HKEY hAp = nullptr;
+        if (RegOpenKeyExW(root, L"Software\\Microsoft\\Windows\\CurrentVersion\\Shell Extensions\\Approved", 0, KEY_SET_VALUE, &hAp) == ERROR_SUCCESS) {
+            for (const wchar_t* c : ours) RegDeleteValueW(hAp, c);
+            RegCloseKey(hAp);
+        }
+        HKEY hPh = nullptr;
+        if (RegOpenKeyExW(root, L"Software\\Microsoft\\Windows\\CurrentVersion\\PreviewHandlers", 0, KEY_SET_VALUE, &hPh) == ERROR_SUCCESS) {
+            RegDeleteValueW(hPh, kPreviewClsid);
+            RegDeleteValueW(hPh, kBridgePreviewClsid);
+            RegCloseKey(hPh);
+        }
+    }
+    // 4) unregister the managed assembly itself (needs the install-dir copy)
+    if (g_allUsers) {
+        wchar_t fxRoot[MAX_PATH] = {};
+        if (GetEnvironmentVariableW(L"WINDIR", fxRoot, MAX_PATH)) {
+            std::wstring fxDir = std::wstring(fxRoot) + L"\\Microsoft.NET\\Framework64\\";
+            WIN32_FIND_DATAW fd = {};
+            std::wstring fxVer;
+            HANDLE h = FindFirstFileW((fxDir + L"v4.0*").c_str(), &fd);
+            if (h != INVALID_HANDLE_VALUE) { fxVer = fd.cFileName; FindClose(h); }
+            if (!fxVer.empty()) {
+                std::wstring cmd = L"\"" + fxDir + fxVer + L"\\regasm.exe\" \"" + installDir() + L"RawiPreviewShell.dll\" /unregister /nologo";
+                runHidden(cmd.c_str(), 60000);
+            }
+        }
+    }
     SHChangeNotify(SHCNE_ASSOCCHANGED, SHCNF_IDLIST, nullptr, nullptr);
 
     // remove permanent files (locked ones go away on next reboot)
     std::wstring dst = installDir();
     deleteOrSchedule(dst + L"DesignCodecShell.dll");
+    deleteOrSchedule(dst + L"RawiPreviewShell.dll");
+    deleteOrSchedule(dst + L"PreviewBridgeShell.cs");
     deleteOrSchedule(dst + L"DesignCodecConverter.exe");
     deleteOrSchedule(dst + L"pdfium.dll");
     if (GetFileAttributesW((dst + L"DesignCodecShell.dll").c_str()) != INVALID_FILE_ATTRIBUTES)
@@ -445,6 +554,14 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int) {
     }
 
     bool needsReboot = false;
+    g_allUsers = isElevated();
+    if (!g_allUsers && !isUninstall) {
+        // machine-wide install needs admin (regasm + HKLM); relaunch elevated
+        wchar_t selfPath[MAX_PATH] = {};
+        GetModuleFileNameW(nullptr, selfPath, MAX_PATH);
+        if ((INT_PTR)ShellExecuteW(nullptr, L"runas", selfPath, nullptr, nullptr, SW_SHOWNORMAL) > 32)
+            return 0;
+    }
     g_allUsers = isElevated();
     if (install(needsReboot)) {
         std::wstring msg =
