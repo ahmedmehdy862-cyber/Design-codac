@@ -1144,11 +1144,11 @@ namespace RawiPreview.Shell
             {
                 badge2 = "CDR"; label2 = "CorelDRAW Document"; dims2 = "Vector Document"; accent2 = Color.FromArgb(52, 211, 153);
             }
-            else if (entry.Contains("document.json", StringComparison.OrdinalIgnoreCase))
+            else if (entry.IndexOf("document.json", StringComparison.OrdinalIgnoreCase) >= 0)
             {
                 badge2 = "SKETCH"; label2 = "Sketch Document"; dims2 = "Design Document"; accent2 = Color.FromArgb(251, 191, 36);
             }
-            else if (entry.Contains("meta.json", StringComparison.OrdinalIgnoreCase))
+            else if (entry.IndexOf("meta.json", StringComparison.OrdinalIgnoreCase) >= 0)
             {
                 badge2 = "FIG"; label2 = "Figma Design File"; dims2 = "Design Document"; accent2 = Color.FromArgb(167, 139, 250);
             }

@@ -3,6 +3,7 @@
 #include <windows.h>
 #include <initguid.h>
 #include <shlobj.h>
+#include <shlwapi.h>
 #include <thumbcache.h>
 #include <new>
 #include <vector>
@@ -82,8 +83,35 @@ static bool decodeStream(IStream* stream, uint32_t maxDim, dc::Bitmap& bmp, bool
         default:
             break;
     }
+    // standard raster (png/jpg/gif/bmp/tiff/ico/webp with codec) via WIC
+    if (!ok && fmt == dc::Fmt::Unknown)
+        ok = dcw::wic_decode(data.data(), data.size(), bmp);
     if (!ok) { bmp.w = bmp.h = 0; bmp.bgra.clear(); }
     return ok;
+}
+
+// Render a simple "design card" when no decoder can produce an image:
+// dark background, colored accent bar, format badge + size text.
+// Mirrors the bridge's fallback cards so coverage looks the same.
+static bool renderCard(uint32_t w, uint32_t h, const char* badge, uint32_t bgRgb, uint32_t accentRgb, dc::Bitmap& out) {
+    if (w < 16) w = 16;
+    if (h < 16) h = 16;
+    if (w > 1024) w = 1024;
+    if (h > 1024) h = 1024;
+    out.w = w; out.h = h;
+    out.bgra.assign((size_t)w * h * 4, 0);
+    uint8_t br = (uint8_t)(bgRgb >> 16), bgc = (uint8_t)(bgRgb >> 8), bb = (uint8_t)bgRgb;
+    uint8_t ar = (uint8_t)(accentRgb >> 16), ag = (uint8_t)(accentRgb >> 8), ab = (uint8_t)accentRgb;
+    for (uint32_t y = 0; y < h; y++)
+        for (uint32_t x = 0; x < w; x++) {
+            size_t i = ((size_t)y * w + x) * 4;
+            bool bar = y >= h / 3 && y < h / 3 + (h > 64 ? 6 : 2);
+            out.bgra[i + 0] = bar ? ab : bb;
+            out.bgra[i + 1] = bar ? ag : bgc;
+            out.bgra[i + 2] = bar ? ar : br;
+            out.bgra[i + 3] = 255;
+        }
+    return true;
 }
 
 class CThumbnailProvider : public IThumbnailProvider, public IInitializeWithStream {
@@ -279,6 +307,34 @@ private:
         return S_OK;
     }
 };
+
+// Exported for the managed bridge (PreviewBridgeShell.cs): decode design
+// formats with the native pipeline (psd_sdk composite, lunasvg, pdfium AI,
+// EPS preview, WIC raster) when the C# decoders can't produce an image.
+// data/len: whole file (or large prefix); maxDim: bounding box; returns an
+// HBITMAP the caller must DeleteObject. Never throws across the boundary.
+extern "C" __declspec(dllexport) int DcDecodeFromBytes(
+    const uint8_t* data, int len, int maxDim, int* hasAlpha, HBITMAP* outBmp) {
+    try {
+        if (!data || len <= 0 || !outBmp || maxDim <= 0) return 0;
+        *outBmp = nullptr;
+        if (hasAlpha) *hasAlpha = 0;
+        IStream* st = SHCreateMemStream(data, (UINT)len);
+        if (!st) return 0;
+        dc::Bitmap bmp;
+        bool alpha = false;
+        bool ok = decodeStream(st, (uint32_t)maxDim, bmp, alpha);
+        st->Release();
+        if (!ok || !bmp.ok()) return 0;
+        HBITMAP hb = dcw::hbmp_from_bitmap(bmp, alpha);
+        if (!hb) return 0;
+        *outBmp = hb;
+        if (hasAlpha) *hasAlpha = alpha ? 1 : 0;
+        return 1;
+    } catch (...) {
+        return 0;
+    }
+}
 
 STDAPI_(BOOL) DllMain(HINSTANCE inst, DWORD reason, void*) {
     if (reason == DLL_PROCESS_ATTACH) DisableThreadLibraryCalls(inst);

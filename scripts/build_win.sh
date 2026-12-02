@@ -43,7 +43,7 @@ EOF
     -Isrc/common -Ideps/psd_sdk/src -Ideps/psd_sdk/src/Psd -DLUNASVG_BUILD_STATIC \
     -Ideps/lunasvg/include -I$PDFDIR/include -Ideps \
     $LUNA/liblunasvg.a $PLUTOLIB \
-    -lole32 -loleaut32 -luuid -lwindowscodecs -lgdi32 \
+    -lole32 -loleaut32 -luuid -lwindowscodecs -lgdi32 -lshlwapi \
     -static -w
   echo "  shell dll: $(du -h $OUT/DesignCodecShell.dll | cut -f1)"
 
@@ -62,16 +62,29 @@ EOF
     -Isrc/common -Ideps/psd_sdk/src -Ideps/psd_sdk/src/Psd -DLUNASVG_BUILD_STATIC \
     -Ideps/lunasvg/include -I$PDFDIR/include -Ideps \
     $LUNA/liblunasvg.a $PLUTOLIB \
-    -lole32 -loleaut32 -luuid -lwindowscodecs -lgdi32 -lshell32 -lshlwapi \
+    -lole32 -loleaut32 -luuid -lwindowscodecs -lgdi32 -lshlwapi -lshell32 -lshlwapi \
     -static -w
   echo "  converter: $(du -h $OUT/DesignCodecConverter.exe | cut -f1)"
 
-  # installer / uninstaller (same binary, name decides)
+  # installer / uninstaller (same binary, name decides); two flavors:
+  #   B = native handler registration (default)
+  #   A = precompiled managed bridge + manual registry (BRIDGE_MANAGED)
   $TRIPLE-clang++ -std=c++17 -O2 -municode -o $OUT/Install-DesignCodec.exe \
     src/win/register/register.cpp \
     build/appicon-$ARCH.res \
     -lshell32 -lshlwapi -luser32 -ladvapi32 -lole32 -luuid -lgdi32 -static -w
   cp $OUT/Install-DesignCodec.exe $OUT/Uninstall-DesignCodec.exe
+
+  OUTA=dist/DesignCodec-A-$ARCH
+  mkdir -p $OUTA
+  $TRIPLE-clang++ -std=c++17 -O2 -municode -DBRIDGE_MANAGED -o $OUTA/Install-DesignCodec.exe \
+    src/win/register/register.cpp \
+    build/appicon-$ARCH.res \
+    -lshell32 -lshlwapi -luser32 -ladvapi32 -lole32 -luuid -lgdi32 -static -w
+  cp $OUTA/Install-DesignCodec.exe $OUTA/Uninstall-DesignCodec.exe
+  cp $OUT/DesignCodecShell.dll $OUT/DesignCodecConverter.exe $PDFDIR/bin/pdfium.dll $OUTA/
+  cp build/bridge/bin/Release/net48/RawiPreviewShell.dll $OUTA/ 2>/dev/null || \
+    cp src/win/register/RawiPreviewShell.dll $OUTA/
 
   # pdfium runtime
   cp $PDFDIR/bin/pdfium.dll $OUT/
