@@ -56,6 +56,39 @@ static void deleteTree(HKEY root, const std::wstring& subkey) {
     SHDeleteKeyW(root, subkey.c_str());
 }
 
+// Run a process fully hidden and wait with a timeout; returns false on
+// timeout/launch failure. Replaces system(), which flashes a console window
+// and can block forever if the child hangs.
+static bool runHidden(const wchar_t* cmdline, DWORD timeoutMs) {
+    STARTUPINFOW si = {};
+    si.cb = sizeof(si);
+    si.dwFlags = STARTF_USESHOWWINDOW;
+    si.wShowWindow = SW_HIDE;
+    PROCESS_INFORMATION pi = {};
+    std::wstring cmd = cmdline;
+    if (!CreateProcessW(nullptr, cmd.data(), nullptr, nullptr, FALSE,
+                        CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi))
+        return false;
+    DWORD r = WaitForSingleObject(pi.hProcess, timeoutMs);
+    if (r == WAIT_TIMEOUT) {
+        TerminateProcess(pi.hProcess, 1);
+        WaitForSingleObject(pi.hProcess, 2000);
+    }
+    CloseHandle(pi.hProcess);
+    CloseHandle(pi.hThread);
+    return r == WAIT_OBJECT_0;
+}
+
+static bool isElevated() {
+    HANDLE tok = nullptr;
+    if (!OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &tok)) return false;
+    TOKEN_ELEVATION el = {};
+    DWORD len = 0;
+    bool elevated = GetTokenInformation(tok, TokenElevation, &el, sizeof(el), &len) && el.TokenIsElevated;
+    CloseHandle(tok);
+    return elevated;
+}
+
 // The ProgID an extension currently points at (e.g. ".psd" -> "Photoshop.PSDFile"),
 // or empty. Explorer asks the ProgID for shell handlers FIRST; only when the
 // ProgID registers no thumbnail handler does it fall back to
@@ -151,6 +184,10 @@ static void deleteOrSchedule(const std::wstring& path) {
 }
 
 static HRESULT g_selfTestHr = E_FAIL;
+static DWORD WINAPI selfTestThread(LPVOID) {
+    g_selfTestHr = selfTest();
+    return 0;
+}
 
 static bool install(bool& needsReboot) {
     std::wstring src = moduleDir();
@@ -238,12 +275,21 @@ static bool install(bool& needsReboot) {
     // icon/thumbnail cache so new handlers show up without a reboot
     SHChangeNotify(SHCNE_ASSOCCHANGED, SHCNF_IDLIST, nullptr, nullptr);
     SHChangeNotify(SHCNE_UPDATEIMAGE | SHCNE_ASSOCCHANGED, SHCNF_IDLIST, nullptr, nullptr);
-    system("ie4uinit.exe -ClearIconCache >nul 2>&1");
+    runHidden(L"ie4uinit.exe -ClearIconCache", 10000);
 
-    // 6) end-to-end self test through the real COM + decode chain; the caller
-    // surfaces the result so a broken setup is visible immediately instead of
-    // "installed but nothing shows".
-    g_selfTestHr = selfTest();
+    // 6) end-to-end self test through the real COM + decode chain, on a worker
+    // thread with a timeout - a wedged handler must never hang the installer.
+    DWORD tid = 0;
+    HANDLE th = CreateThread(nullptr, 0, &selfTestThread, nullptr, 0, &tid);
+    if (th) {
+        if (WaitForSingleObject(th, 15000) == WAIT_TIMEOUT) {
+            TerminateThread(th, 1);
+            g_selfTestHr = HRESULT_FROM_WIN32(ERROR_TIMEOUT);
+        }
+        CloseHandle(th);
+    } else {
+        g_selfTestHr = selfTest();
+    }
     return true;
 }
 
@@ -287,16 +333,29 @@ static void uninstall(bool& filesPending) {
 }
 
 static void offerExplorerRestart() {
+    if (isElevated()) {
+        // Relaunching explorer.exe from an elevated process does not restore
+        // the shell on many systems - the desktop is left with no taskbar and
+        // looks frozen. Advise a manual sign-out instead of killing it.
+        MessageBoxW(nullptr,
+            L"تم. لكي تظهر المعاينات، سجّل الخروج ثم الدخول (أو أعد تشغيل الجهاز).\n\nملاحظة: لا نعيد تشغيل المستكشف تلقائياً لأن المثبّت يعمل بصلاحيات مسؤول.",
+            L"DesignCodec", MB_OK | MB_ICONINFORMATION);
+        return;
+    }
     int r = MessageBoxW(nullptr,
         L"تم. لكي تظهر المعاينات فوراً يُفضّل إعادة تشغيل مستكشف ويندوز (أو تسجيل الخروج والدخول).\n\nإعادة تشغيل المستكشف الآن؟",
         L"DesignCodec", MB_YESNO | MB_ICONQUESTION);
     if (r == IDYES) {
-        system("taskkill /f /im explorer.exe >nul 2>&1");
-        Sleep(800);
+        // Windows restarts the shell automatically after taskkill; bounded wait
+        runHidden(L"cmd.exe /c taskkill /f /im explorer.exe", 8000);
+        Sleep(1000);
         // stale cached thumbnails survive an Explorer restart; wipe them while
         // Explorer (which locks the cache files) is down
         clearThumbCache();
-        ShellExecuteW(nullptr, L"open", L"explorer.exe", nullptr, nullptr, SW_SHOW);
+        // ensure a shell exists even if auto-restart didn't kick in
+        HWND tray = FindWindowW(L"Shell_TrayWnd", nullptr);
+        if (!tray)
+            ShellExecuteW(nullptr, L"open", L"explorer.exe", nullptr, nullptr, SW_SHOW);
     }
 }
 

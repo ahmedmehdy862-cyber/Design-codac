@@ -24,13 +24,16 @@ static void packbits_row(const uint8_t* src, uint32_t n, std::vector<uint8_t>& o
             out.push_back(src[i]);
             i += run;
         } else {
-            // literal block: collect until a run of 3 or 128 bytes
+            // literal block: collect until a run of 3 or 128 bytes.
+            // Cap at exactly 128: header byte is len-1, and 128 would be a
+            // PackBits NOP and corrupt the stream.
             uint32_t start = i;
             i += run;
             while (i < n && (i - start) < 128) {
                 uint32_t r2 = 1;
                 while (i + r2 < n && r2 < 128 && src[i + r2] == src[i]) r2++;
                 if (r2 >= 3) break;
+                if (i - start + r2 > 128) { i = start + 128; break; }
                 i += r2;
             }
             uint32_t len = i - start;

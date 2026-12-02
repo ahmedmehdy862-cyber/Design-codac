@@ -52,10 +52,13 @@ static bool decodeStream(IStream* stream, uint32_t maxDim, dc::Bitmap& bmp, bool
                 if (tw >= maxDim || th >= maxDim) ok = dcw::wic_decode(jpeg.data(), jpeg.size(), bmp);
                 if (ok && (bmp.w > maxDim || bmp.h > maxDim)) dc::scale_to_fit(bmp, maxDim);
             }
-            if (!ok && whole) {
+            // full composite decode only for reasonably sized files: a huge
+            // PSB would stall the Explorer preview thread and look like a hang
+            if (!ok && whole && size <= 96ull * 1024 * 1024) {
                 ok = dc::psd_decode_composite(data.data(), data.size(), bmp);
                 if (ok) { hasAlpha = true; dc::scale_to_fit(bmp, maxDim); }
             }
+            // last resort: the embedded thumbnail, upscaled
             if (!ok && !bmp.ok() && !jpeg.empty())
                 ok = dcw::wic_decode(jpeg.data(), jpeg.size(), bmp);
             break;
@@ -200,6 +203,16 @@ public:
         bool hasAlpha = false;
         uint32_t maxDim = (uint32_t)(w > h ? w : h);
         if (!decodeStream(m_stream, maxDim, bmp, hasAlpha)) return E_FAIL;
+        // fit within the pane in BOTH dimensions (decode maxDim is the longer side)
+        if (bmp.w > (uint32_t)w || bmp.h > (uint32_t)h) {
+            uint32_t fitW = (uint32_t)w, fitH = (uint32_t)h;
+            uint32_t lim = bmp.w * fitH > bmp.h * fitW ? fitW * bmp.h / bmp.h : 0; // placeholder, recomputed below
+            // scale so that max(scaledW/w, scaledH/h) <= 1
+            uint64_t sw = (uint64_t)bmp.w * fitH / bmp.h;   // width if we fit height
+            uint32_t target = (uint32_t)(sw <= fitW ? fitH : ((uint64_t)bmp.h * fitW / bmp.w));
+            (void)lim;
+            dc::scale_to_fit(bmp, target > 0 ? target : 1);
+        }
 
         m_hbmp = dcw::hbmp_from_bitmap(bmp, hasAlpha);
         if (!m_hbmp) return E_OUTOFMEMORY;
