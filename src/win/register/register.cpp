@@ -13,6 +13,9 @@
 #include <windows.h>
 #include <shlwapi.h>
 #include <shlobj.h>
+#include <initguid.h>
+#include <thumbcache.h>
+#include <string.h>
 #include <string>
 
 // {7C4A9E21-6B3D-4F58-9A2E-1D8C5B0F3E47} - must match shell.cpp
@@ -50,6 +53,77 @@ static void deleteTree(HKEY root, const std::wstring& subkey) {
     SHDeleteKeyW(root, subkey.c_str());
 }
 
+// The ProgID an extension currently points at (e.g. ".psd" -> "Photoshop.PSDFile"),
+// or empty. Explorer asks the ProgID for shell handlers FIRST; only when the
+// ProgID registers no thumbnail handler does it fall back to
+// SystemFileAssociations. So on machines with Photoshop we must also register
+// under the ProgID itself (the HKCU view shadows the machine-wide ProgID key).
+static std::wstring progIdFor(const wchar_t* ext) {
+    // the user's effective association (UserChoice) wins over the HKCR default
+    std::wstring ucKey = std::wstring(L"Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\FileExts\\") + ext + L"\\UserChoice";
+    wchar_t buf[256] = {};
+    DWORD len = sizeof(buf);
+    if (RegGetValueW(HKEY_CURRENT_USER, ucKey.c_str(), L"ProgId", RRF_RT_REG_SZ, nullptr, buf, &len) == ERROR_SUCCESS && buf[0])
+        return buf;
+    len = sizeof(buf); buf[0] = 0;
+    if (RegGetValueW(HKEY_CLASSES_ROOT, ext, nullptr, RRF_RT_REG_SZ, nullptr, buf, &len) == ERROR_SUCCESS)
+        return buf;
+    return L"";
+}
+
+// Delete thumbnail/icon caches for the current user. Call while Explorer is
+// dead (files are locked otherwise); failures are fine to ignore.
+static void clearThumbCache() {
+    wchar_t dir[MAX_PATH] = {};
+    if (GetEnvironmentVariableW(L"LOCALAPPDATA", dir, MAX_PATH) == 0) return;
+    std::wstring pat = std::wstring(dir) + L"\\Microsoft\\Windows\\Explorer\\*cache_*.db";
+    WIN32_FIND_DATAW fd = {};
+    HANDLE h = FindFirstFileW(pat.c_str(), &fd);
+    if (h == INVALID_HANDLE_VALUE) return;
+    do {
+        std::wstring p = std::wstring(dir) + L"\\Microsoft\\Windows\\Explorer\\" + fd.cFileName;
+        for (int i = 0; i < 3 && !DeleteFileW(p.c_str()); i++) Sleep(300);
+    } while (FindNextFileW(h, &fd));
+    FindClose(h);
+}
+
+// End-to-end self test: resolve our CLSID through the registry we just wrote,
+// load the installed DLL, and render a tiny in-memory SVG through the real
+// thumbnail path. Returns S_OK only if the whole chain works on this machine.
+static HRESULT selfTest() {
+    HRESULT hr = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
+    bool inited = SUCCEEDED(hr);
+    if (!inited && hr != RPC_E_CHANGED_MODE) return hr;
+
+    CLSID clsid = {};
+    hr = CLSIDFromString(kClsid, &clsid);
+    IThumbnailProvider* tp = nullptr;
+    if (SUCCEEDED(hr))
+        hr = CoCreateInstance(clsid, nullptr, CLSCTX_INPROC_SERVER,
+                              IID_IThumbnailProvider, (void**)&tp);
+    HBITMAP hbmp = nullptr;
+    if (SUCCEEDED(hr) && tp) {
+        const char* svg =
+            "<svg xmlns='http://www.w3.org/2000/svg' width='64' height='64'>"
+            "<rect width='64' height='64' fill='#2DD4BF'/></svg>";
+        IStream* st = SHCreateMemStream((const BYTE*)svg, (UINT)strlen(svg));
+        IInitializeWithStream* init = nullptr;
+        if (st && SUCCEEDED(tp->QueryInterface(IID_IInitializeWithStream, (void**)&init))) {
+            hr = init->Initialize(st, STGM_READ);
+            if (SUCCEEDED(hr)) {
+                WTS_ALPHATYPE at = WTSAT_UNKNOWN;
+                hr = tp->GetThumbnail(256, &hbmp, &at);
+            }
+            init->Release();
+        } else hr = E_FAIL;
+        if (st) st->Release();
+        tp->Release();
+    }
+    if (hbmp) DeleteObject(hbmp);
+    if (inited) CoUninitialize();
+    return hr;
+}
+
 // Copy one file to the install dir. If the target is locked (e.g. the shell
 // DLL is loaded in Explorer during an upgrade), schedule the replace for the
 // next reboot and report that through needsReboot.
@@ -72,6 +146,8 @@ static void deleteOrSchedule(const std::wstring& path) {
     if (!DeleteFileW(path.c_str()))
         MoveFileExW(path.c_str(), nullptr, MOVEFILE_DELAY_UNTIL_REBOOT);
 }
+
+static HRESULT g_selfTestHr = E_FAIL;
 
 static bool install(bool& needsReboot) {
     std::wstring src = moduleDir();
@@ -111,6 +187,10 @@ static bool install(bool& needsReboot) {
             std::wstring(classes) + ext + L"\\shellex\\" + kThumbnailHandlerKey, nullptr, kClsid);
         setRegString(HKEY_CURRENT_USER,
             std::wstring(classes) + L"SystemFileAssociations\\" + ext + L"\\shellex\\" + kThumbnailHandlerKey, nullptr, kClsid);
+        std::wstring progid = progIdFor(ext);
+        if (!progid.empty())
+            setRegString(HKEY_CURRENT_USER,
+                classes + progid + L"\\shellex\\" + kThumbnailHandlerKey, nullptr, kClsid);
     }
 
     // 4) context-menu convert verbs
@@ -139,6 +219,11 @@ static bool install(bool& needsReboot) {
     SHChangeNotify(SHCNE_ASSOCCHANGED, SHCNF_IDLIST, nullptr, nullptr);
     SHChangeNotify(SHCNE_UPDATEIMAGE | SHCNE_ASSOCCHANGED, SHCNF_IDLIST, nullptr, nullptr);
     system("ie4uinit.exe -ClearIconCache >nul 2>&1");
+
+    // 6) end-to-end self test through the real COM + decode chain; the caller
+    // surfaces the result so a broken setup is visible immediately instead of
+    // "installed but nothing shows".
+    g_selfTestHr = selfTest();
     return true;
 }
 
@@ -151,6 +236,9 @@ static void uninstall(bool& filesPending) {
     for (const wchar_t* ext : kExts) {
         deleteTree(HKEY_CURRENT_USER, std::wstring(classes) + ext + L"\\shellex\\" + kThumbnailHandlerKey);
         deleteTree(HKEY_CURRENT_USER, std::wstring(classes) + L"SystemFileAssociations\\" + ext + L"\\shellex\\" + kThumbnailHandlerKey);
+        std::wstring progid = progIdFor(ext);
+        if (!progid.empty())
+            deleteTree(HKEY_CURRENT_USER, classes + progid + L"\\shellex\\" + kThumbnailHandlerKey);
     }
     for (const wchar_t* ext : verbExts)
         for (const wchar_t* vk : verbKeys)
@@ -175,6 +263,9 @@ static void offerExplorerRestart() {
     if (r == IDYES) {
         system("taskkill /f /im explorer.exe >nul 2>&1");
         Sleep(800);
+        // stale cached thumbnails survive an Explorer restart; wipe them while
+        // Explorer (which locks the cache files) is down
+        clearThumbCache();
         ShellExecuteW(nullptr, L"open", L"explorer.exe", nullptr, nullptr, SW_SHOW);
     }
 }
@@ -208,6 +299,13 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int) {
             L"\nيمكنك حذف مجلد التحميل الآن، وسيستمر البرنامج في العمل بعد كل إعادة تشغيل تلقائياً.";
         if (needsReboot)
             msg += L"\n\n(كان هناك إصدار سابق قيد الاستخدام؛ سيُستبدل بعد إعادة تشغيل الجهاز مرة واحدة.)";
+        if (SUCCEEDED(g_selfTestHr))
+            msg += L"\n\nالفحص الذاتي: يعمل ✅";
+        else {
+            wchar_t code[64] = {};
+            _snwprintf_s(code, 64, L"0x%08X", (unsigned)g_selfTestHr);
+            msg += std::wstring(L"\n\nتنبيه: فشل الفحص الذاتي (") + code + L"). أرسل هذا الكود للدعم.";
+        }
         MessageBoxW(nullptr, msg.c_str(), L"DesignCodec", MB_ICONINFORMATION);
         offerExplorerRestart();
         return 0;

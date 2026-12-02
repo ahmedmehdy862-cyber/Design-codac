@@ -70,7 +70,7 @@ EOF
   $TRIPLE-clang++ -std=c++17 -O2 -municode -o $OUT/Install-DesignCodec.exe \
     src/win/register/register.cpp \
     build/appicon-$ARCH.res \
-    -lshell32 -lshlwapi -luser32 -ladvapi32 -static -w
+    -lshell32 -lshlwapi -luser32 -ladvapi32 -lole32 -luuid -lgdi32 -static -w
   cp $OUT/Install-DesignCodec.exe $OUT/Uninstall-DesignCodec.exe
 
   # pdfium runtime
