@@ -25,6 +25,7 @@ static const wchar_t* kThumbnailHandlerKey = L"{E357FCCD-A995-4576-B01F-23463015
 static const wchar_t* kPreviewHandlerKey = L"{8895B1C6-B41F-4C1C-A562-0D564250836F}";
 static const wchar_t* kPrevHostAppId = L"{6D2B5079-2F0B-48DD-AB7F-97CEC514D30B}";
 static const wchar_t* kExts[] = { L".psd", L".psb", L".ai", L".eps", L".svg" };
+static bool g_allUsers = false; // true when running elevated: register machine-wide like the classic codec installers
 
 static std::wstring moduleDir() {
     wchar_t path[MAX_PATH] = {};
@@ -37,9 +38,59 @@ static std::wstring moduleDir() {
 
 static std::wstring installDir() {
     wchar_t base[MAX_PATH] = {};
+    if (g_allUsers) {
+        DWORD n = GetEnvironmentVariableW(L"ProgramFiles", base, MAX_PATH);
+        if (n == 0 || n >= MAX_PATH) wcscpy_s(base, L"C:\\Program Files");
+        return std::wstring(base) + L"\\DesignCodec\\";
+    }
     DWORD n = GetEnvironmentVariableW(L"LOCALAPPDATA", base, MAX_PATH);
     if (n == 0 || n >= MAX_PATH) wcscpy_s(base, L"C:\\DesignCodec");
     return std::wstring(base) + L"\\DesignCodec\\";
+}
+
+static bool setRegString(HKEY root, const std::wstring& subkey, const wchar_t* value, const std::wstring& data);
+
+// registry root + classes path for the current install scope
+static HKEY scopeRoot() { return g_allUsers ? HKEY_LOCAL_MACHINE : HKEY_CURRENT_USER; }
+static const wchar_t* scopeClasses() { return g_allUsers ? L"SOFTWARE\\Classes\\" : L"Software\\Classes\\"; }
+
+// Back up an existing shellex default value before we overwrite it, so
+// uninstall can restore the previous handler (e.g. another codec pack).
+static void backupAndSet(HKEY root, const std::wstring& subkey, const std::wstring& newVal) {
+    wchar_t old[512] = {};
+    DWORD len = sizeof(old);
+    std::wstring full = (root == HKEY_LOCAL_MACHINE ? std::wstring() : std::wstring()) + subkey;
+    LONG rc = RegGetValueW(root, subkey.c_str(), nullptr, RRF_RT_REG_SZ, nullptr, old, &len);
+    if (rc == ERROR_SUCCESS && old[0] && _wcsicmp(old, newVal.c_str()) != 0) {
+        std::wstring bk = std::wstring(L"SOFTWARE\\DesignCodec\\HandlerBackups");
+        HKEY h = nullptr;
+        if (RegCreateKeyExW(root, bk.c_str(), 0, nullptr, 0, KEY_WRITE, nullptr, &h, nullptr) == ERROR_SUCCESS) {
+            std::wstring name = subkey;
+            for (auto& c : name) if (!iswalnum(c) && c != L'.' && c != L'_' && c != L'-') c = L'_';
+            std::wstring val = subkey + L"|" + old;
+            RegSetValueExW(h, name.c_str(), 0, REG_SZ, (const BYTE*)val.c_str(), (DWORD)((val.size() + 1) * sizeof(wchar_t)));
+            RegCloseKey(h);
+        }
+    }
+    setRegString(root, subkey, nullptr, newVal);
+}
+
+// Restore backed-up handler values on uninstall.
+static void restoreBackups() {
+    HKEY root = scopeRoot();
+    HKEY h = nullptr;
+    if (RegOpenKeyExW(root, L"SOFTWARE\\DesignCodec\\HandlerBackups", 0, KEY_READ, &h) != ERROR_SUCCESS) return;
+    wchar_t name[512], data[1024];
+    for (DWORD i = 0;; i++) {
+        DWORD nl = 512, dl = sizeof(data);
+        if (RegEnumValueW(h, i, name, &nl, nullptr, nullptr, (LPBYTE)data, &dl) != ERROR_SUCCESS) break;
+        std::wstring v = data;
+        size_t bar = v.find(L'|');
+        if (bar == std::wstring::npos) continue;
+        setRegString(root, v.substr(0, bar), nullptr, v.substr(bar + 1));
+    }
+    RegCloseKey(h);
+    SHDeleteKeyW(root, L"SOFTWARE\\DesignCodec\\HandlerBackups");
 }
 
 static bool setRegString(HKEY root, const std::wstring& subkey, const wchar_t* value, const std::wstring& data) {
@@ -184,6 +235,7 @@ static void deleteOrSchedule(const std::wstring& path) {
 }
 
 static HRESULT g_selfTestHr = E_FAIL;
+
 static DWORD WINAPI selfTestThread(LPVOID) {
     g_selfTestHr = selfTest();
     return 0;
@@ -211,21 +263,29 @@ static bool install(bool& needsReboot) {
 
     std::wstring dll = dst + L"DesignCodecShell.dll";
     std::wstring conv = dst + L"DesignCodecConverter.exe";
-    const wchar_t* classes = L"Software\\Classes\\";
+    const wchar_t* classes = scopeClasses();
+    const HKEY root = scopeRoot();
 
     // 2) CLSID registration (per-user) pointing at the permanent copy.
     //    Thumbnail provider + preview-pane handler, both in the same DLL.
-    setRegString(HKEY_CURRENT_USER, std::wstring(classes) + L"CLSID\\" + kClsid, nullptr, L"DesignCodec Thumbnail Provider");
-    setRegString(HKEY_CURRENT_USER, std::wstring(classes) + L"CLSID\\" + kClsid + L"\\InprocServer32", nullptr, dll);
-    setRegString(HKEY_CURRENT_USER, std::wstring(classes) + L"CLSID\\" + kClsid + L"\\InprocServer32", L"ThreadingModel", L"Apartment");
-    setRegString(HKEY_CURRENT_USER, std::wstring(classes) + L"CLSID\\" + kPreviewClsid, nullptr, L"DesignCodec Preview Handler");
-    setRegString(HKEY_CURRENT_USER, std::wstring(classes) + L"CLSID\\" + kPreviewClsid, L"DisplayName", L"DesignCodec Preview Handler");
-    setRegString(HKEY_CURRENT_USER, std::wstring(classes) + L"CLSID\\" + kPreviewClsid, L"AppID", kPrevHostAppId);
-    setRegString(HKEY_CURRENT_USER, std::wstring(classes) + L"CLSID\\" + kPreviewClsid + L"\\InprocServer32", nullptr, dll);
-    setRegString(HKEY_CURRENT_USER, std::wstring(classes) + L"CLSID\\" + kPreviewClsid + L"\\InprocServer32", L"ThreadingModel", L"Apartment");
-    // list it as a known preview handler (per-user view)
-    setRegString(HKEY_CURRENT_USER,
+    setRegString(root, std::wstring(classes) + L"CLSID\\" + kClsid, nullptr, L"DesignCodec Thumbnail Provider");
+    setRegString(root, std::wstring(classes) + L"CLSID\\" + kClsid + L"\\InprocServer32", nullptr, dll);
+    setRegString(root, std::wstring(classes) + L"CLSID\\" + kClsid + L"\\InprocServer32", L"ThreadingModel", L"Apartment");
+    setRegString(root, std::wstring(classes) + L"CLSID\\" + kPreviewClsid, nullptr, L"DesignCodec Preview Handler");
+    setRegString(root, std::wstring(classes) + L"CLSID\\" + kPreviewClsid, L"DisplayName", L"DesignCodec Preview Handler");
+    setRegString(root, std::wstring(classes) + L"CLSID\\" + kPreviewClsid, L"AppID", kPrevHostAppId);
+    setRegString(root, std::wstring(classes) + L"CLSID\\" + kPreviewClsid + L"\\InprocServer32", nullptr, dll);
+    setRegString(root, std::wstring(classes) + L"CLSID\\" + kPreviewClsid + L"\\InprocServer32", L"ThreadingModel", L"Apartment");
+    // list it as a known preview handler, and mark both handlers as approved
+    // shell extensions (some policies refuse unlisted ones)
+    setRegString(root,
         L"Software\\Microsoft\\Windows\\CurrentVersion\\PreviewHandlers",
+        kPreviewClsid, L"DesignCodec Preview Handler");
+    setRegString(root,
+        L"Software\\Microsoft\\Windows\\CurrentVersion\\Shell Extensions\\Approved",
+        kClsid, L"DesignCodec Thumbnail Provider");
+    setRegString(root,
+        L"Software\\Microsoft\\Windows\\CurrentVersion\\Shell Extensions\\Approved",
         kPreviewClsid, L"DesignCodec Preview Handler");
 
     // 3) thumbnail handler per extension — register BOTH under the extension
@@ -233,20 +293,14 @@ static bool install(bool& needsReboot) {
     // by Explorer whenever the extension already has a ProgID (e.g. when
     // Photoshop is installed), while SystemFileAssociations is always merged.
     for (const wchar_t* ext : kExts) {
-        setRegString(HKEY_CURRENT_USER,
-            std::wstring(classes) + ext + L"\\shellex\\" + kThumbnailHandlerKey, nullptr, kClsid);
-        setRegString(HKEY_CURRENT_USER,
-            std::wstring(classes) + L"SystemFileAssociations\\" + ext + L"\\shellex\\" + kThumbnailHandlerKey, nullptr, kClsid);
-        setRegString(HKEY_CURRENT_USER,
-            std::wstring(classes) + ext + L"\\shellex\\" + kPreviewHandlerKey, nullptr, kPreviewClsid);
-        setRegString(HKEY_CURRENT_USER,
-            std::wstring(classes) + L"SystemFileAssociations\\" + ext + L"\\shellex\\" + kPreviewHandlerKey, nullptr, kPreviewClsid);
+        backupAndSet(root, std::wstring(classes) + ext + L"\\shellex\\" + kThumbnailHandlerKey, kClsid);
+        backupAndSet(root, std::wstring(classes) + L"SystemFileAssociations\\" + ext + L"\\shellex\\" + kThumbnailHandlerKey, kClsid);
+        backupAndSet(root, std::wstring(classes) + ext + L"\\shellex\\" + kPreviewHandlerKey, kPreviewClsid);
+        backupAndSet(root, std::wstring(classes) + L"SystemFileAssociations\\" + ext + L"\\shellex\\" + kPreviewHandlerKey, kPreviewClsid);
         std::wstring progid = progIdFor(ext);
         if (!progid.empty()) {
-            setRegString(HKEY_CURRENT_USER,
-                classes + progid + L"\\shellex\\" + kThumbnailHandlerKey, nullptr, kClsid);
-            setRegString(HKEY_CURRENT_USER,
-                classes + progid + L"\\shellex\\" + kPreviewHandlerKey, nullptr, kPreviewClsid);
+            backupAndSet(root, classes + progid + L"\\shellex\\" + kThumbnailHandlerKey, kClsid);
+            backupAndSet(root, classes + progid + L"\\shellex\\" + kPreviewHandlerKey, kPreviewClsid);
         }
     }
 
@@ -264,8 +318,8 @@ static bool install(bool& needsReboot) {
         for (const wchar_t* ext : verbExts) {
             for (const Verb& v : verbs) {
                 std::wstring base = std::wstring(classes) + L"SystemFileAssociations\\" + ext + L"\\shell\\" + v.key;
-                setRegString(HKEY_CURRENT_USER, base, nullptr, v.label);
-                setRegString(HKEY_CURRENT_USER, base + L"\\command", nullptr,
+                setRegString(root, base, nullptr, v.label);
+                setRegString(root, base + L"\\command", nullptr,
                              L"\"" + conv + L"\" \"%1\"" + v.args);
             }
         }
@@ -294,23 +348,34 @@ static bool install(bool& needsReboot) {
 }
 
 static void uninstall(bool& filesPending) {
-    const wchar_t* classes = L"Software\\Classes\\";
+    g_allUsers = isElevated();
+    const wchar_t* classes = scopeClasses();
+    const HKEY root = scopeRoot();
     const wchar_t* verbKeys[] = { L"DesignCodecConvertPng", L"DesignCodecConvertJpg",
                                   L"DesignCodecConvertPsd", L"DesignCodecConvertPdf" };
     const wchar_t* verbExts[] = { L".psd", L".psb", L".ai", L".eps", L".svg",
                                   L".png", L".jpg", L".jpeg", L".bmp", L".tiff", L".tif", L".tga", L".gif" };
+    restoreBackups();
     for (const wchar_t* ext : kExts) {
-        deleteTree(HKEY_CURRENT_USER, std::wstring(classes) + ext + L"\\shellex\\" + kThumbnailHandlerKey);
-        deleteTree(HKEY_CURRENT_USER, std::wstring(classes) + ext + L"\\shellex\\" + kPreviewHandlerKey);
-        deleteTree(HKEY_CURRENT_USER, std::wstring(classes) + L"SystemFileAssociations\\" + ext + L"\\shellex\\" + kThumbnailHandlerKey);
-        deleteTree(HKEY_CURRENT_USER, std::wstring(classes) + L"SystemFileAssociations\\" + ext + L"\\shellex\\" + kPreviewHandlerKey);
+        deleteTree(root, std::wstring(classes) + ext + L"\\shellex\\" + kThumbnailHandlerKey);
+        deleteTree(root, std::wstring(classes) + ext + L"\\shellex\\" + kPreviewHandlerKey);
+        deleteTree(root, std::wstring(classes) + L"SystemFileAssociations\\" + ext + L"\\shellex\\" + kThumbnailHandlerKey);
+        deleteTree(root, std::wstring(classes) + L"SystemFileAssociations\\" + ext + L"\\shellex\\" + kPreviewHandlerKey);
         std::wstring progid = progIdFor(ext);
         if (!progid.empty()) {
-            deleteTree(HKEY_CURRENT_USER, classes + progid + L"\\shellex\\" + kThumbnailHandlerKey);
-            deleteTree(HKEY_CURRENT_USER, classes + progid + L"\\shellex\\" + kPreviewHandlerKey);
+            deleteTree(root, classes + progid + L"\\shellex\\" + kThumbnailHandlerKey);
+            deleteTree(root, classes + progid + L"\\shellex\\" + kPreviewHandlerKey);
         }
     }
-    deleteTree(HKEY_CURRENT_USER, std::wstring(classes) + L"CLSID\\" + kPreviewClsid);
+    deleteTree(root, std::wstring(classes) + L"CLSID\\" + kPreviewClsid);
+    {
+        HKEY hAp = nullptr;
+        if (RegOpenKeyExW(root, L"Software\\Microsoft\\Windows\\CurrentVersion\\Shell Extensions\\Approved", 0, KEY_SET_VALUE, &hAp) == ERROR_SUCCESS) {
+            RegDeleteValueW(hAp, kClsid);
+            RegDeleteValueW(hAp, kPreviewClsid);
+            RegCloseKey(hAp);
+        }
+    }
     HKEY hPh = nullptr;
     if (RegOpenKeyExW(HKEY_CURRENT_USER, L"Software\\Microsoft\\Windows\\CurrentVersion\\PreviewHandlers", 0, KEY_SET_VALUE, &hPh) == ERROR_SUCCESS) {
         RegDeleteValueW(hPh, kPreviewClsid);
@@ -318,8 +383,8 @@ static void uninstall(bool& filesPending) {
     }
     for (const wchar_t* ext : verbExts)
         for (const wchar_t* vk : verbKeys)
-            deleteTree(HKEY_CURRENT_USER, std::wstring(classes) + L"SystemFileAssociations\\" + ext + L"\\shell\\" + vk);
-    deleteTree(HKEY_CURRENT_USER, std::wstring(classes) + L"CLSID\\" + kClsid);
+            deleteTree(root, std::wstring(classes) + L"SystemFileAssociations\\" + ext + L"\\shell\\" + vk);
+    deleteTree(root, std::wstring(classes) + L"CLSID\\" + kClsid);
     SHChangeNotify(SHCNE_ASSOCCHANGED, SHCNF_IDLIST, nullptr, nullptr);
 
     // remove permanent files (locked ones go away on next reboot)
@@ -380,9 +445,12 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int) {
     }
 
     bool needsReboot = false;
+    g_allUsers = isElevated();
     if (install(needsReboot)) {
         std::wstring msg =
-            L"تم تثبيت DesignCodec لحسابك فقط (بدون صلاحيات مسؤول).\n\n"
+            g_allUsers
+                ? std::wstring(L"تم تثبيت DesignCodec لكل المستخدمين (صلاحيات مسؤول).\n\n")
+                : std::wstring(L"تم تثبيت DesignCodec لحسابك فقط (بدون صلاحيات مسؤول).\n\n");
             L"الصيغ: PSD, PSB, AI, EPS, SVG — المعاينات في مستكشف الملفات، والتحويل من قائمة كليك يمين.\n\n"
             L"نُسخت ملفات البرنامج إلى مجلد دائم:\n" + installDir() +
             L"\nيمكنك حذف مجلد التحميل الآن، وسيستمر البرنامج في العمل بعد كل إعادة تشغيل تلقائياً.";
