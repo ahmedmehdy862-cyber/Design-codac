@@ -14,7 +14,74 @@
 static const CLSID CLSID_DesignCodecThumbnail =
     {0x7c4a9e21, 0x6b3d, 0x4f58, {0x9a, 0x2e, 0x1d, 0x8c, 0x5b, 0xf0, 0x3e, 0x47}};
 
+// {7C4A9E22-6B3D-4F58-9A2E-1D8C5B0F3E47} - preview-pane handler
+static const CLSID CLSID_DesignCodecPreview =
+    {0x7c4a9e22, 0x6b3d, 0x4f58, {0x9a, 0x2e, 0x1d, 0x8c, 0x5b, 0xf0, 0x3e, 0x47}};
+
 static LONG g_locks = 0;
+
+// Shared: decode a full stream into a bitmap fitting maxDim. Mirrors the
+// thumbnail logic; hasAlpha reports whether the source carries transparency.
+static bool decodeStream(IStream* stream, uint32_t maxDim, dc::Bitmap& bmp, bool& hasAlpha) {
+    if (!stream) return false;
+    hasAlpha = false;
+    STATSTG st = {};
+    ULONGLONG size = 0;
+    if (SUCCEEDED(stream->Stat(&st, STATFLAG_NONAME))) size = st.cbSize.QuadPart;
+    ULONGLONG toRead = size;
+    bool whole = true;
+    if (toRead == 0 || toRead > 256ull * 1024 * 1024) {
+        toRead = 32ull * 1024 * 1024;
+        whole = false;
+    }
+    std::vector<uint8_t> data((size_t)toRead);
+    LARGE_INTEGER zero = {};
+    stream->Seek(zero, STREAM_SEEK_SET, nullptr);
+    ULONG got = 0;
+    if (FAILED(stream->Read(data.data(), (ULONG)toRead, &got)) || got == 0) return false;
+    data.resize(got);
+
+    dc::Fmt fmt = dc::sniff(data.data(), data.size());
+    bool ok = false;
+    switch (fmt) {
+        case dc::Fmt::PSD:
+        case dc::Fmt::PSB: {
+            std::vector<uint8_t> jpeg;
+            uint32_t tw = 0, th = 0;
+            if (dc::psd_extract_thumbnail(data.data(), data.size(), jpeg, tw, th)) {
+                if (tw >= maxDim || th >= maxDim) ok = dcw::wic_decode(jpeg.data(), jpeg.size(), bmp);
+                if (ok && (bmp.w > maxDim || bmp.h > maxDim)) dc::scale_to_fit(bmp, maxDim);
+            }
+            if (!ok && whole) {
+                ok = dc::psd_decode_composite(data.data(), data.size(), bmp);
+                if (ok) { hasAlpha = true; dc::scale_to_fit(bmp, maxDim); }
+            }
+            if (!ok && !bmp.ok() && !jpeg.empty())
+                ok = dcw::wic_decode(jpeg.data(), jpeg.size(), bmp);
+            break;
+        }
+        case dc::Fmt::SVG:
+            ok = dc::svg_decode(data.data(), data.size(), maxDim, bmp);
+            if (ok) hasAlpha = true;
+            break;
+        case dc::Fmt::AI_PDF:
+            ok = dc::ai_decode(data.data(), data.size(), maxDim, bmp);
+            break;
+        case dc::Fmt::EPS: {
+            std::vector<uint8_t> tiff;
+            if (dc::eps_extract_preview(data.data(), data.size(), tiff) &&
+                dcw::wic_decode(tiff.data(), tiff.size(), bmp)) {
+                ok = true;
+                dc::scale_to_fit(bmp, maxDim);
+            }
+            break;
+        }
+        default:
+            break;
+    }
+    if (!ok) { bmp.w = bmp.h = 0; bmp.bgra.clear(); }
+    return ok;
+}
 
 class CThumbnailProvider : public IThumbnailProvider, public IInitializeWithStream {
 public:
@@ -58,53 +125,9 @@ public:
         if (cx == 0) cx = 256;
         if (cx > 1024) cx = 1024;
 
-        std::vector<uint8_t> data;
-        if (!readStream(data)) return E_FAIL;
-        if (data.empty()) return E_FAIL;
-
-        dc::Fmt fmt = dc::sniff(data.data(), data.size());
         dc::Bitmap bmp;
         bool hasAlpha = false;
-
-        switch (fmt) {
-            case dc::Fmt::PSD:
-            case dc::Fmt::PSB: {
-                std::vector<uint8_t> jpeg;
-                uint32_t tw = 0, th = 0;
-                bool got = false;
-                if (dc::psd_extract_thumbnail(data.data(), data.size(), jpeg, tw, th)) {
-                    // Use the embedded thumbnail when it is big enough for the request
-                    if (tw >= cx || th >= cx) got = dcw::wic_decode(jpeg.data(), jpeg.size(), bmp);
-                    if (got && (bmp.w > cx || bmp.h > cx)) dc::scale_to_fit(bmp, cx);
-                }
-                if (!got && m_wholeFile) {
-                    got = dc::psd_decode_composite(data.data(), data.size(), bmp);
-                    if (got) {
-                        hasAlpha = true;
-                        dc::scale_to_fit(bmp, cx);
-                    }
-                }
-                if (!got && !bmp.ok() && !jpeg.empty())
-                    got = dcw::wic_decode(jpeg.data(), jpeg.size(), bmp);
-                break;
-            }
-            case dc::Fmt::SVG:
-                if (dc::svg_decode(data.data(), data.size(), cx, bmp)) hasAlpha = true;
-                break;
-            case dc::Fmt::AI_PDF:
-                dc::ai_decode(data.data(), data.size(), cx, bmp);
-                break;
-            case dc::Fmt::EPS: {
-                std::vector<uint8_t> tiff;
-                if (dc::eps_extract_preview(data.data(), data.size(), tiff) &&
-                    dcw::wic_decode(tiff.data(), tiff.size(), bmp))
-                    dc::scale_to_fit(bmp, cx);
-                break;
-            }
-            default:
-                return E_FAIL;
-        }
-        if (!bmp.ok()) return E_FAIL;
+        if (!decodeStream(m_stream, cx, bmp, hasAlpha)) return E_FAIL;
 
         HBITMAP hbmp = dcw::hbmp_from_bitmap(bmp, hasAlpha);
         if (!hbmp) return E_OUTOFMEMORY;
@@ -114,31 +137,104 @@ public:
     }
 
 private:
-    bool readStream(std::vector<uint8_t>& out) {
-        m_wholeFile = false;
-        STATSTG st = {};
-        ULONGLONG size = 0;
-        if (SUCCEEDED(m_stream->Stat(&st, STATFLAG_NONAME))) size = st.cbSize.QuadPart;
-        ULONGLONG toRead = size;
-        if (toRead == 0 || toRead > 256ull * 1024 * 1024) {
-            // too big (or unknown): read a prefix, enough for the fast paths
-            toRead = 32ull * 1024 * 1024;
-        } else {
-            m_wholeFile = true;
-        }
-        out.resize((size_t)toRead);
-        LARGE_INTEGER zero = {};
-        m_stream->Seek(zero, STREAM_SEEK_SET, nullptr);
-        ULONG got = 0;
-        HRESULT hr = m_stream->Read(out.data(), (ULONG)toRead, &got);
-        if (FAILED(hr) || got == 0) { out.clear(); return false; }
-        out.resize(got);
-        return true;
-    }
-
     LONG m_ref;
     IStream* m_stream;
-    bool m_wholeFile = false;
+};
+
+// Preview-pane handler (IPreviewHandler): renders the decoded bitmap into a
+// child STATIC control hosted by Explorer's preview window.
+class CPreviewHandler : public IPreviewHandler, public IInitializeWithStream {
+public:
+    CPreviewHandler() : m_ref(1), m_stream(nullptr), m_hwndParent(nullptr),
+                        m_hwndPreview(nullptr), m_hbmp(nullptr) {
+        InterlockedIncrement(&g_locks);
+    }
+    ~CPreviewHandler() { cleanup(); InterlockedDecrement(&g_locks); }
+
+    STDMETHODIMP QueryInterface(REFIID riid, void** ppv) override {
+        if (!ppv) return E_POINTER;
+        if (riid == IID_IUnknown || riid == IID_IPreviewHandler)
+            *ppv = static_cast<IPreviewHandler*>(this);
+        else if (riid == IID_IInitializeWithStream)
+            *ppv = static_cast<IInitializeWithStream*>(this);
+        else { *ppv = nullptr; return E_NOINTERFACE; }
+        AddRef();
+        return S_OK;
+    }
+    STDMETHODIMP_(ULONG) AddRef() override { return InterlockedIncrement(&m_ref); }
+    STDMETHODIMP_(ULONG) Release() override {
+        LONG r = InterlockedDecrement(&m_ref);
+        if (r == 0) delete this;
+        return r;
+    }
+
+    STDMETHODIMP Initialize(IStream* stream, DWORD) override {
+        if (m_stream) m_stream->Release();
+        m_stream = stream;
+        if (m_stream) m_stream->AddRef();
+        return S_OK;
+    }
+
+    STDMETHODIMP SetWindow(HWND hwnd, const RECT* prc) override {
+        if (!hwnd || !prc) return E_INVALIDARG;
+        m_hwndParent = hwnd;
+        m_rc = *prc;
+        if (m_hwndPreview) {
+            MoveWindow(m_hwndPreview, 0, 0, m_rc.right - m_rc.left, m_rc.bottom - m_rc.top, TRUE);
+        }
+        return S_OK;
+    }
+    STDMETHODIMP SetRect(const RECT* prc) override {
+        if (!prc) return E_INVALIDARG;
+        m_rc = *prc;
+        if (m_hwndPreview)
+            MoveWindow(m_hwndPreview, 0, 0, m_rc.right - m_rc.left, m_rc.bottom - m_rc.top, TRUE);
+        return S_OK;
+    }
+    STDMETHODIMP DoPreview() override {
+        if (!m_hwndParent || !m_stream) return E_FAIL;
+        int w = m_rc.right - m_rc.left, h = m_rc.bottom - m_rc.top;
+        if (w <= 0 || h <= 0) return E_FAIL;
+
+        dc::Bitmap bmp;
+        bool hasAlpha = false;
+        uint32_t maxDim = (uint32_t)(w > h ? w : h);
+        if (!decodeStream(m_stream, maxDim, bmp, hasAlpha)) return E_FAIL;
+
+        m_hbmp = dcw::hbmp_from_bitmap(bmp, hasAlpha);
+        if (!m_hbmp) return E_OUTOFMEMORY;
+
+        // center the image inside the preview area, white background
+        m_hwndPreview = CreateWindowExW(0, L"Static", nullptr,
+            WS_CHILD | WS_VISIBLE | SS_BITMAP | SS_CENTERIMAGE,
+            0, 0, w, h, m_hwndParent, nullptr, nullptr, nullptr);
+        if (!m_hwndPreview) return E_FAIL;
+        SendMessageW(m_hwndPreview, STM_SETIMAGE, IMAGE_BITMAP, (LPARAM)m_hbmp);
+        HBRUSH bg = CreateSolidBrush(RGB(255, 255, 255));
+        SetClassLongPtrW(m_hwndPreview, GCLP_HBRBACKGROUND, (LONG_PTR)bg);
+        return S_OK;
+    }
+    STDMETHODIMP Unload() override { cleanup(); return S_OK; }
+    STDMETHODIMP SetFocus() override { if (m_hwndPreview) ::SetFocus(m_hwndPreview); return S_OK; }
+    STDMETHODIMP QueryFocus(HWND* phwnd) override {
+        if (!phwnd) return E_INVALIDARG;
+        *phwnd = GetFocus();
+        return *phwnd ? S_OK : E_FAIL;
+    }
+    STDMETHODIMP TranslateAccelerator(MSG*) override { return S_FALSE; }
+
+private:
+    void cleanup() {
+        if (m_hwndPreview) { DestroyWindow(m_hwndPreview); m_hwndPreview = nullptr; }
+        if (m_hbmp) { DeleteObject(m_hbmp); m_hbmp = nullptr; }
+        if (m_stream) { m_stream->Release(); m_stream = nullptr; }
+    }
+    LONG m_ref;
+    IStream* m_stream;
+    HWND m_hwndParent;
+    HWND m_hwndPreview;
+    HBITMAP m_hbmp;
+    RECT m_rc = {};
 };
 
 class CClassFactory : public IClassFactory {
@@ -151,14 +247,19 @@ public:
     }
     STDMETHODIMP_(ULONG) AddRef() override { return 2; }
     STDMETHODIMP_(ULONG) Release() override { return 1; }
+    explicit CClassFactory(bool preview) : m_preview(preview) {}
     STDMETHODIMP CreateInstance(IUnknown* outer, REFIID riid, void** ppv) override {
         if (outer) return CLASS_E_NOAGGREGATION;
-        CThumbnailProvider* p = new (std::nothrow) CThumbnailProvider();
+        IUnknown* p = nullptr;
+        if (m_preview) p = static_cast<IPreviewHandler*>(new (std::nothrow) CPreviewHandler());
+        else p = static_cast<IThumbnailProvider*>(new (std::nothrow) CThumbnailProvider());
         if (!p) return E_OUTOFMEMORY;
         HRESULT hr = p->QueryInterface(riid, ppv);
         p->Release();
         return hr;
     }
+private:
+    bool m_preview;
     STDMETHODIMP LockServer(BOOL lock) override {
         if (lock) InterlockedIncrement(&g_locks);
         else InterlockedDecrement(&g_locks);
@@ -172,9 +273,15 @@ STDAPI_(BOOL) DllMain(HINSTANCE inst, DWORD reason, void*) {
 }
 
 STDAPI DllGetClassObject(REFCLSID clsid, REFIID riid, void** ppv) {
-    if (clsid != CLSID_DesignCodecThumbnail) return CLASS_E_CLASSNOTAVAILABLE;
-    static CClassFactory factory;
-    return factory.QueryInterface(riid, ppv);
+    if (clsid == CLSID_DesignCodecThumbnail) {
+        static CClassFactory factory(false);
+        return factory.QueryInterface(riid, ppv);
+    }
+    if (clsid == CLSID_DesignCodecPreview) {
+        static CClassFactory factory(true);
+        return factory.QueryInterface(riid, ppv);
+    }
+    return CLASS_E_CLASSNOTAVAILABLE;
 }
 
 STDAPI DllCanUnloadNow() {

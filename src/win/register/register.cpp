@@ -20,7 +20,10 @@
 
 // {7C4A9E21-6B3D-4F58-9A2E-1D8C5B0F3E47} - must match shell.cpp
 static const wchar_t* kClsid = L"{7C4A9E21-6B3D-4F58-9A2E-1D8C5B0F3E47}";
+static const wchar_t* kPreviewClsid = L"{7C4A9E22-6B3D-4F58-9A2E-1D8C5B0F3E47}";
 static const wchar_t* kThumbnailHandlerKey = L"{E357FCCD-A995-4576-B01F-234630154E96}";
+static const wchar_t* kPreviewHandlerKey = L"{8895B1C6-B41F-4C1C-A562-0D564250836F}";
+static const wchar_t* kPrevHostAppId = L"{6D2B5079-2F0B-48DD-AB7F-97CEC514D30B}";
 static const wchar_t* kExts[] = { L".psd", L".psb", L".ai", L".eps", L".svg" };
 
 static std::wstring moduleDir() {
@@ -173,10 +176,20 @@ static bool install(bool& needsReboot) {
     std::wstring conv = dst + L"DesignCodecConverter.exe";
     const wchar_t* classes = L"Software\\Classes\\";
 
-    // 2) CLSID registration (per-user) pointing at the permanent copy
+    // 2) CLSID registration (per-user) pointing at the permanent copy.
+    //    Thumbnail provider + preview-pane handler, both in the same DLL.
     setRegString(HKEY_CURRENT_USER, std::wstring(classes) + L"CLSID\\" + kClsid, nullptr, L"DesignCodec Thumbnail Provider");
     setRegString(HKEY_CURRENT_USER, std::wstring(classes) + L"CLSID\\" + kClsid + L"\\InprocServer32", nullptr, dll);
     setRegString(HKEY_CURRENT_USER, std::wstring(classes) + L"CLSID\\" + kClsid + L"\\InprocServer32", L"ThreadingModel", L"Apartment");
+    setRegString(HKEY_CURRENT_USER, std::wstring(classes) + L"CLSID\\" + kPreviewClsid, nullptr, L"DesignCodec Preview Handler");
+    setRegString(HKEY_CURRENT_USER, std::wstring(classes) + L"CLSID\\" + kPreviewClsid, L"DisplayName", L"DesignCodec Preview Handler");
+    setRegString(HKEY_CURRENT_USER, std::wstring(classes) + L"CLSID\\" + kPreviewClsid, L"AppID", kPrevHostAppId);
+    setRegString(HKEY_CURRENT_USER, std::wstring(classes) + L"CLSID\\" + kPreviewClsid + L"\\InprocServer32", nullptr, dll);
+    setRegString(HKEY_CURRENT_USER, std::wstring(classes) + L"CLSID\\" + kPreviewClsid + L"\\InprocServer32", L"ThreadingModel", L"Apartment");
+    // list it as a known preview handler (per-user view)
+    setRegString(HKEY_CURRENT_USER,
+        L"Software\\Microsoft\\Windows\\CurrentVersion\\PreviewHandlers",
+        kPreviewClsid, L"DesignCodec Preview Handler");
 
     // 3) thumbnail handler per extension — register BOTH under the extension
     // key and under SystemFileAssociations. The extension key alone is ignored
@@ -187,10 +200,17 @@ static bool install(bool& needsReboot) {
             std::wstring(classes) + ext + L"\\shellex\\" + kThumbnailHandlerKey, nullptr, kClsid);
         setRegString(HKEY_CURRENT_USER,
             std::wstring(classes) + L"SystemFileAssociations\\" + ext + L"\\shellex\\" + kThumbnailHandlerKey, nullptr, kClsid);
+        setRegString(HKEY_CURRENT_USER,
+            std::wstring(classes) + ext + L"\\shellex\\" + kPreviewHandlerKey, nullptr, kPreviewClsid);
+        setRegString(HKEY_CURRENT_USER,
+            std::wstring(classes) + L"SystemFileAssociations\\" + ext + L"\\shellex\\" + kPreviewHandlerKey, nullptr, kPreviewClsid);
         std::wstring progid = progIdFor(ext);
-        if (!progid.empty())
+        if (!progid.empty()) {
             setRegString(HKEY_CURRENT_USER,
                 classes + progid + L"\\shellex\\" + kThumbnailHandlerKey, nullptr, kClsid);
+            setRegString(HKEY_CURRENT_USER,
+                classes + progid + L"\\shellex\\" + kPreviewHandlerKey, nullptr, kPreviewClsid);
+        }
     }
 
     // 4) context-menu convert verbs
@@ -235,10 +255,20 @@ static void uninstall(bool& filesPending) {
                                   L".png", L".jpg", L".jpeg", L".bmp", L".tiff", L".tif", L".tga", L".gif" };
     for (const wchar_t* ext : kExts) {
         deleteTree(HKEY_CURRENT_USER, std::wstring(classes) + ext + L"\\shellex\\" + kThumbnailHandlerKey);
+        deleteTree(HKEY_CURRENT_USER, std::wstring(classes) + ext + L"\\shellex\\" + kPreviewHandlerKey);
         deleteTree(HKEY_CURRENT_USER, std::wstring(classes) + L"SystemFileAssociations\\" + ext + L"\\shellex\\" + kThumbnailHandlerKey);
+        deleteTree(HKEY_CURRENT_USER, std::wstring(classes) + L"SystemFileAssociations\\" + ext + L"\\shellex\\" + kPreviewHandlerKey);
         std::wstring progid = progIdFor(ext);
-        if (!progid.empty())
+        if (!progid.empty()) {
             deleteTree(HKEY_CURRENT_USER, classes + progid + L"\\shellex\\" + kThumbnailHandlerKey);
+            deleteTree(HKEY_CURRENT_USER, classes + progid + L"\\shellex\\" + kPreviewHandlerKey);
+        }
+    }
+    deleteTree(HKEY_CURRENT_USER, std::wstring(classes) + L"CLSID\\" + kPreviewClsid);
+    HKEY hPh = nullptr;
+    if (RegOpenKeyExW(HKEY_CURRENT_USER, L"Software\\Microsoft\\Windows\\CurrentVersion\\PreviewHandlers", 0, KEY_SET_VALUE, &hPh) == ERROR_SUCCESS) {
+        RegDeleteValueW(hPh, kPreviewClsid);
+        RegCloseKey(hPh);
     }
     for (const wchar_t* ext : verbExts)
         for (const wchar_t* vk : verbKeys)
