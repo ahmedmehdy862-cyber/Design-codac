@@ -3,7 +3,7 @@
 set -e
 cd "$(dirname "$0")/.."
 ROOT=$PWD
-MINGW=$ROOT/deps/llvm-mingw/bin
+MINGW=$ROOT/deps/llvm-mingw-msvcrt/bin
 export PATH="$MINGW:$PATH"
 PSD_SRCS=$(ls deps/psd_sdk/src/Psd/*.cpp | grep -v -e NativeFile_Mac -e 'PsdNativeFile\.cpp' -e NativeFile_Linux)
 
@@ -21,7 +21,7 @@ set(CMAKE_SYSTEM_NAME Windows)
 set(CMAKE_C_COMPILER $TRIPLE-clang)
 set(CMAKE_CXX_COMPILER $TRIPLE-clang++)
 set(CMAKE_RC_COMPILER $TRIPLE-windres)
-set(CMAKE_FIND_ROOT_PATH $ROOT/deps/llvm-mingw/$TRIPLE)
+set(CMAKE_FIND_ROOT_PATH $ROOT/deps/llvm-mingw-msvcrt/$TRIPLE)
 EOF
   cmake -S deps/lunasvg -B build/lunasvg-win-$ARCH \
     -DCMAKE_TOOLCHAIN_FILE=$ROOT/build/toolchain-$ARCH.cmake \
