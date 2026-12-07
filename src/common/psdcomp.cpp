@@ -44,6 +44,9 @@ private:
 
 bool psd_decode_composite(const uint8_t* d, size_t n, Bitmap& out) {
     if (!d || n < 32) return false;
+    // PSB (version 2) uses 8-byte lengths / 4-byte RLE counts that psd_sdk does not
+    // understand: it would decode garbage. Refuse; callers fall back to the embedded thumbnail.
+    if (d[4] == 0 && d[5] == 2) return false;
     psd::MallocAllocator alloc;
     MemoryFile file(&alloc, d, n);
     psd::Document* doc = psd::CreateDocument(&file, &alloc);
@@ -51,43 +54,57 @@ bool psd_decode_composite(const uint8_t* d, size_t n, Bitmap& out) {
     DC_DBG("psdcomp: %ux%u channels=%u bits=%u mode=%u\n", doc->width, doc->height, doc->channelCount, doc->bitsPerChannel, doc->colorMode);
     bool done = false;
 
-    const bool rgbOk = (doc->colorMode == psd::colorMode::RGB) && (doc->channelCount >= 3) &&
-                       (doc->bitsPerChannel == 8 || doc->bitsPerChannel == 16);
+    const unsigned mode = (unsigned)doc->colorMode;
+    const unsigned need = (mode == psd::colorMode::RGB) ? 3u : (mode == psd::colorMode::CMYK) ? 4u :
+                          (mode == psd::colorMode::GRAYSCALE) ? 1u : 0u;
+    const bool modeOk = need != 0 && doc->channelCount >= need &&
+                        (doc->bitsPerChannel == 8 || doc->bitsPerChannel == 16);
     const uint64_t pixels = (uint64_t)doc->width * doc->height;
     // refuse absurd canvases to keep memory sane inside Explorer
-    if (rgbOk && doc->width > 0 && doc->height > 0 && pixels <= 300000000ull) {
+    if (modeOk && doc->width > 0 && doc->height > 0 && pixels <= 300000000ull) {
         psd::ImageDataSection* section = psd::ParseImageDataSection(doc, &file, &alloc);
-        DC_DBG("psdcomp: section=%p imageCount=%u\n", (void*)section, section ? section->imageCount : 0);
-        if (section && section->imageCount >= 3 && section->images) {
-            DC_DBG("psdcomp: R=%p G=%p B=%p\n", section->images[0].data, section->images[1].data, section->images[2].data);
-            const uint8_t* R = (const uint8_t*)section->images[0].data;
-            const uint8_t* G = (const uint8_t*)section->images[1].data;
-            const uint8_t* B = (const uint8_t*)section->images[2].data;
-            const uint8_t* A = (section->imageCount >= 4 && section->images[3].data)
-                               ? (const uint8_t*)section->images[3].data : nullptr;
-            if (R && G && B) {
+        DC_DBG("psdcomp: section=%p imageCount=%u mode=%u\n", (void*)section, section ? section->imageCount : 0, mode);
+        if (section && section->imageCount >= need && section->images) {
+            const bool is16 = doc->bitsPerChannel == 16;
+            auto ch = [&](unsigned c) -> const uint8_t* {
+                return (c < section->imageCount) ? (const uint8_t*)section->images[c].data : nullptr;
+            };
+            // sample as 8-bit (psd_sdk endian-converts 16-bit samples to native order)
+            auto S = [&](const uint8_t* p, uint64_t i) -> uint8_t {
+                return is16 ? (uint8_t)(((const uint16_t*)p)[i] >> 8) : p[i];
+            };
+            bool have = true;
+            for (unsigned c = 0; c < need; c++) if (!ch(c)) have = false;
+            if (have) {
+                // extra channel after the colour channels is transparency (RGB/Gray only;
+                // CMYK composites carry spot/alpha channels we do not trust)
+                const uint8_t* A = (mode != psd::colorMode::CMYK) ? ch(need) : nullptr;
                 out.w = doc->width;
                 out.h = doc->height;
                 out.bgra.resize((size_t)pixels * 4);
                 uint8_t* dst = out.bgra.data();
-                if (doc->bitsPerChannel == 8) {
+                if (mode == psd::colorMode::RGB) {
+                    const uint8_t *R = ch(0), *G = ch(1), *B = ch(2);
                     for (uint64_t i = 0; i < pixels; i++) {
-                        dst[i * 4 + 0] = B[i];
-                        dst[i * 4 + 1] = G[i];
-                        dst[i * 4 + 2] = R[i];
-                        dst[i * 4 + 3] = A ? A[i] : 255;
+                        dst[i*4+0] = S(B,i); dst[i*4+1] = S(G,i); dst[i*4+2] = S(R,i);
+                        dst[i*4+3] = A ? S(A,i) : 255;
+                    }
+                } else if (mode == psd::colorMode::GRAYSCALE) {
+                    const uint8_t* K = ch(0);
+                    for (uint64_t i = 0; i < pixels; i++) {
+                        uint8_t v = S(K,i);
+                        dst[i*4+0] = dst[i*4+1] = dst[i*4+2] = v;
+                        dst[i*4+3] = A ? S(A,i) : 255;
                     }
                 } else {
-                    // psd_sdk endian-converts samples to native order; take the high byte
-                    const uint16_t* R16 = (const uint16_t*)R;
-                    const uint16_t* G16 = (const uint16_t*)G;
-                    const uint16_t* B16 = (const uint16_t*)B;
-                    const uint16_t* A16 = (const uint16_t*)A;
+                    // Photoshop stores CMYK composites inverted (255 = no ink)
+                    const uint8_t *C = ch(0), *M = ch(1), *Y = ch(2), *K = ch(3);
                     for (uint64_t i = 0; i < pixels; i++) {
-                        dst[i * 4 + 0] = (uint8_t)(B16[i] >> 8);
-                        dst[i * 4 + 1] = (uint8_t)(G16[i] >> 8);
-                        dst[i * 4 + 2] = (uint8_t)(R16[i] >> 8);
-                        dst[i * 4 + 3] = A16 ? (uint8_t)(A16[i] >> 8) : 255;
+                        unsigned k = S(K,i);
+                        dst[i*4+2] = (uint8_t)((S(C,i) * k + 127) / 255);
+                        dst[i*4+1] = (uint8_t)((S(M,i) * k + 127) / 255);
+                        dst[i*4+0] = (uint8_t)((S(Y,i) * k + 127) / 255);
+                        dst[i*4+3] = 255;
                     }
                 }
                 done = true;

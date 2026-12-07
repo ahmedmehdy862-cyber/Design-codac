@@ -225,6 +225,113 @@ namespace RawiPreview.Shell
         }
     }
 
+    internal static class NativeBridge
+    {
+        [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+        private static extern IntPtr LoadLibraryExW(string path, IntPtr h, uint flags);
+        [DllImport("kernel32.dll", CharSet = CharSet.Ansi)]
+        private static extern IntPtr GetProcAddress(IntPtr h, string name);
+        [DllImport("gdi32.dll")]
+        private static extern int GetDIBits(IntPtr hdc, IntPtr hbm, uint start, uint lines, byte[] bits, ref BMIH bmi, uint usage);
+        [DllImport("gdi32.dll")]
+        private static extern bool DeleteObject(IntPtr h);
+        [DllImport("user32.dll")]
+        private static extern IntPtr GetDC(IntPtr hwnd);
+        [DllImport("user32.dll")]
+        private static extern int ReleaseDC(IntPtr hwnd, IntPtr hdc);
+        [DllImport("gdi32.dll")]
+        private static extern int GetObjectW(IntPtr h, int cb, byte[] buf);
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct BMIH
+        {
+            public uint biSize; public int biWidth; public int biHeight; public ushort biPlanes; public ushort biBitCount;
+            public uint biCompression, biSizeImage; public int biXPelsPerMeter, biYPelsPerMeter; public uint biClrUsed, biClrImportant;
+        }
+
+        [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
+        private delegate int DecodeFn(byte[] data, int len, int maxDim, out int hasAlpha, out IntPtr hbmp);
+
+        private static DecodeFn _fn;
+        private static bool _tried;
+
+        public static bool LooksNative(byte[] d)
+        {
+            if (d[0] == 0x38 && d[1] == 0x42 && d[2] == 0x50 && d[3] == 0x53) return true;      // PSD/PSB
+            if (d[0] == 0xC5 && d[1] == 0xD0 && d[2] == 0xD3 && d[3] == 0xC6) return true;      // DOS EPS
+            int n = Math.Min(d.Length, 4096);
+            string t = Encoding.GetEncoding("ISO-8859-1").GetString(d, 0, n);
+            return t.IndexOf("%PDF-", StringComparison.Ordinal) >= 0 ||
+                   t.IndexOf("%!PS-Adobe", StringComparison.Ordinal) >= 0 ||
+                   t.IndexOf("<svg", StringComparison.OrdinalIgnoreCase) >= 0;
+        }
+
+        private static DecodeFn Load()
+        {
+            if (_tried) return _fn;
+            _tried = true;
+            try
+            {
+                string dir = Path.GetDirectoryName(new Uri(System.Reflection.Assembly.GetExecutingAssembly().CodeBase).LocalPath);
+                IntPtr mod = LoadLibraryExW(Path.Combine(dir, "DesignCodecShell.dll"), IntPtr.Zero, 0x8); // altered search path: finds pdfium.dll beside it
+                if (mod == IntPtr.Zero) return null;
+                IntPtr p = GetProcAddress(mod, "DcDecodeFromBytes");
+                if (p == IntPtr.Zero) return null;
+                _fn = (DecodeFn)Marshal.GetDelegateForFunctionPointer(p, typeof(DecodeFn));
+            }
+            catch { _fn = null; }
+            return _fn;
+        }
+
+        public static Bitmap TryDecode(byte[] data, int maxDim, out bool alpha)
+        {
+            alpha = false;
+            DecodeFn fn = Load();
+            if (fn == null) return null;
+            int a; IntPtr hb;
+            if (fn(data, data.Length, maxDim, out a, out hb) == 0 || hb == IntPtr.Zero) return null;
+            try
+            {
+                byte[] bm = new byte[32];
+                if (GetObjectW(hb, Marshal.SizeOf(typeof(IntPtr)) == 8 ? 32 : 24, bm) == 0) return null;
+                int w = BitConverter.ToInt32(bm, 4), h = BitConverter.ToInt32(bm, 8);
+                if (w <= 0 || h <= 0 || w > 16384 || h > 16384) return null;
+                BMIH bi = new BMIH();
+                bi.biSize = (uint)Marshal.SizeOf(typeof(BMIH)); bi.biWidth = w; bi.biHeight = -h; bi.biPlanes = 1; bi.biBitCount = 32;
+                byte[] px = new byte[w * h * 4];
+                IntPtr dc = GetDC(IntPtr.Zero);
+                int got;
+                try { got = GetDIBits(dc, hb, 0, (uint)h, px, ref bi, 0); }
+                finally { ReleaseDC(IntPtr.Zero, dc); }
+                if (got == 0) return null;
+                if (a != 0)
+                {
+                    for (int i = 0; i < px.Length; i += 4)
+                    {
+                        int al = px[i + 3];
+                        if (al > 0 && al < 255)
+                        {
+                            px[i] = (byte)Math.Min(255, px[i] * 255 / al);
+                            px[i + 1] = (byte)Math.Min(255, px[i + 1] * 255 / al);
+                            px[i + 2] = (byte)Math.Min(255, px[i + 2] * 255 / al);
+                        }
+                    }
+                }
+                else
+                {
+                    for (int i = 3; i < px.Length; i += 4) px[i] = 255;
+                }
+                Bitmap bmp = new Bitmap(w, h, PixelFormat.Format32bppArgb);
+                BitmapData bd = bmp.LockBits(new Rectangle(0, 0, w, h), ImageLockMode.WriteOnly, PixelFormat.Format32bppArgb);
+                try { Marshal.Copy(px, 0, bd.Scan0, px.Length); }
+                finally { bmp.UnlockBits(bd); }
+                alpha = a != 0;
+                return bmp;
+            }
+            finally { DeleteObject(hb); }
+        }
+    }
+
     internal sealed class DecodedDesignInfo : IDisposable
     {
         public string FormatBadge;
@@ -250,8 +357,8 @@ namespace RawiPreview.Shell
         private const int MaxStreamReadBytes = 64 * 1024 * 1024; // 64 MB absolute safety cap
         private const int HeaderProbeBytes = 2 * 1024 * 1024;    // 2 MB probe for XMP/PDF markers
         private const int HeadProbeBytes = 4 * 1024 * 1024;      // default head sniff window
-        private const int PsdReadCap = 8 * 1024 * 1024;          // PSD header + resource blocks only
-        private const int VectorReadCap = 16 * 1024 * 1024;      // XMP + embedded preview scan
+        private const int PsdReadCap = 64 * 1024 * 1024;          // PSD header + resource blocks only
+        private const int VectorReadCap = 64 * 1024 * 1024;      // XMP + embedded preview scan
 
         public static byte[] ReadStreamSafely(IStream comStream, out long totalLength)
         {
@@ -395,7 +502,47 @@ namespace RawiPreview.Shell
             return false;
         }
 
+        [ThreadStatic] private static bool _cardRendered;
+
+        /// <summary>
+        /// Real-content policy: for PSD/AI/EPS/SVG try the native decoders (full composite,
+        /// vector render) when available, and never hand Explorer a generated "card"
+        /// (format name + size) as if it were the file's content: no thumbnail is returned instead.
+        /// </summary>
         public static DecodedDesignInfo Decode(byte[] data, long totalLength, int targetWidth, int targetHeight)
+        {
+            _cardRendered = false;
+            DecodedDesignInfo info = DecodeManaged(data, totalLength, targetWidth, targetHeight);
+            try
+            {
+                if (data != null && data.Length >= 8 && NativeBridge.LooksNative(data))
+                {
+                    bool complete = data.Length >= totalLength;
+                    bool psd = data[0] == 0x38 && data[1] == 0x42 && data[2] == 0x50 && data[3] == 0x53;
+                    if (complete || psd)
+                    {
+                        bool alpha;
+                        Bitmap nb = NativeBridge.TryDecode(data, Math.Max(targetWidth, targetHeight), out alpha);
+                        if (nb != null)
+                        {
+                            if (info.PreviewBitmap != null) info.PreviewBitmap.Dispose();
+                            info.PreviewBitmap = nb;
+                            info.HasAlpha = alpha;
+                            _cardRendered = false;
+                        }
+                    }
+                }
+            }
+            catch { }
+            if (_cardRendered && info.PreviewBitmap != null)
+            {
+                info.PreviewBitmap.Dispose();
+                info.PreviewBitmap = null; // honest "no thumbnail" instead of a format-name card
+            }
+            return info;
+        }
+
+        private static DecodedDesignInfo DecodeManaged(byte[] data, long totalLength, int targetWidth, int targetHeight)
         {
             DecodedDesignInfo info = new DecodedDesignInfo();
             info.StreamLength = totalLength;
@@ -2088,6 +2235,7 @@ namespace RawiPreview.Shell
 
         private static Bitmap RenderFallbackCard(int width, int height, string badge, string subtitle, Color bg, Color accent)
         {
+            _cardRendered = true;
             int w = Math.Max(128, Math.Min(512, width));
             int h = Math.Max(128, Math.Min(512, height));
             Bitmap bmp = new Bitmap(w, h, PixelFormat.Format32bppArgb);
