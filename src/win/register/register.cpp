@@ -362,17 +362,21 @@ static bool install(bool& needsReboot) {
         return false;
     }
     {
+        // mscoree.dll (the .NET shim) lives in System32 on Windows 7/10/11, NOT in
+        // the Framework folder. A 64-bit installer sees the 64-bit one there; a
+        // 32-bit installer on 64-bit Windows gets SysWOW64 via the redirector.
+        wchar_t sysDir[MAX_PATH] = {};
+        GetSystemDirectoryW(sysDir, MAX_PATH);
+        std::wstring mscoree = std::wstring(sysDir) + L"\\mscoree.dll";
         wchar_t winDir[MAX_PATH] = {};
         if (!GetEnvironmentVariableW(L"WINDIR", winDir, MAX_PATH)) wcscpy_s(winDir, L"C:\\Windows");
-        std::wstring mscoree = std::wstring(winDir) + L"\\Microsoft.NET\\Framework64\\v4.0.30319\\mscoree.dll";
-        if (GetFileAttributesW(mscoree.c_str()) == INVALID_FILE_ATTRIBUTES) {
-            // 32-bit Windows
-            mscoree = std::wstring(winDir) + L"\\Microsoft.NET\\Framework\\v4.0.30319\\mscoree.dll";
-        }
-        if (GetFileAttributesW(mscoree.c_str()) == INVALID_FILE_ATTRIBUTES) {
+        std::wstring fwk4 = std::wstring(winDir) + L"\\Microsoft.NET\\Framework\\v4.0.30319\\clr.dll";
+        if (GetFileAttributesW(mscoree.c_str()) == INVALID_FILE_ATTRIBUTES ||
+            GetFileAttributesW(fwk4.c_str()) == INVALID_FILE_ATTRIBUTES) {
             MessageBoxW(nullptr, L".NET Framework 4.x غير موجود على هذا الجهاز.", L"DesignCodec", MB_ICONERROR);
             return false;
         }
+        mscoree = L"mscoree.dll"; // bare name, exactly as regasm registers it
         std::wstring codebase = L"file:///" + bridgeDll;
         for (auto& c : codebase) if (c == L'\\') c = L'/';
         struct ManagedCls { const wchar_t* clsid; const wchar_t* progId; const wchar_t* cls; };
@@ -401,6 +405,31 @@ static bool install(bool& needsReboot) {
     // 2) Native build: the shell dll IS the handler for all extensions.
     copyToInstall(src + L"DesignCodecShell.dll", dst + L"DesignCodecShell.dll", needsReboot);
 #endif
+    // 2b) remove the OTHER flavor's registration first (A <-> B switch, or an
+    // older v0.5 native install), so its CLSIDs/bindings never get captured
+    // as "previous handlers" by backupAndSet and restored on uninstall.
+#ifdef BRIDGE_MANAGED
+    const wchar_t* otherCls[] = { kClsid, kPreviewClsid };
+#else
+    const wchar_t* otherCls[] = { kBridgeThumbClsid, kBridgePreviewClsid };
+#endif
+    for (const wchar_t* ext : kBridgeExts) {
+        std::wstring progid = progIdFor(ext);
+        const wchar_t* keys[] = { kThumbnailHandlerKey, kPreviewHandlerKey };
+        for (const wchar_t* k : keys)
+            for (const wchar_t* c : otherCls) {
+                removeBindingIf(root, std::wstring(classes) + ext + L"\\shellex\\" + k, c);
+                removeBindingIf(root, std::wstring(classes) + L"SystemFileAssociations\\" + ext + L"\\shellex\\" + k, c);
+                if (!progid.empty()) removeBindingIf(root, classes + progid + L"\\shellex\\" + k, c);
+            }
+    }
+    for (const wchar_t* c : otherCls) {
+        deleteTree(root, std::wstring(classes) + L"CLSID\\" + c);
+        HKEY hA = nullptr;
+        if (RegOpenKeyExW(root, L"Software\\Microsoft\\Windows\\CurrentVersion\\Shell Extensions\\Approved", 0, KEY_SET_VALUE, &hA) == ERROR_SUCCESS) { RegDeleteValueW(hA, c); RegCloseKey(hA); }
+        HKEY hP = nullptr;
+        if (RegOpenKeyExW(root, L"Software\\Microsoft\\Windows\\CurrentVersion\\PreviewHandlers", 0, KEY_SET_VALUE, &hP) == ERROR_SUCCESS) { RegDeleteValueW(hP, c); RegCloseKey(hP); }
+    }
     // 3) Handler metadata + bindings across extension keys,
     //    SystemFileAssociations and the active ProgIDs, with backup of any
     //    previous handlers (restored on uninstall).
@@ -461,24 +490,6 @@ static bool install(bool& needsReboot) {
         }
     }
 
-    // clean up any previous native-DLL registration (v0.5 and earlier):
-    // remove shellex bindings only where they still point at OUR old CLSIDs
-    for (const wchar_t* ext : kExts) {
-        std::wstring progid = progIdFor(ext);
-        const wchar_t* keys[] = { kThumbnailHandlerKey, kPreviewHandlerKey };
-        for (const wchar_t* k : keys) {
-            removeBindingIf(root, std::wstring(classes) + ext + L"\\shellex\\" + k, kClsid);
-            removeBindingIf(root, std::wstring(classes) + ext + L"\\shellex\\" + k, kPreviewClsid);
-            removeBindingIf(root, std::wstring(classes) + L"SystemFileAssociations\\" + ext + L"\\shellex\\" + k, kClsid);
-            removeBindingIf(root, std::wstring(classes) + L"SystemFileAssociations\\" + ext + L"\\shellex\\" + k, kPreviewClsid);
-            if (!progid.empty()) {
-                removeBindingIf(root, classes + progid + L"\\shellex\\" + k, kClsid);
-                removeBindingIf(root, classes + progid + L"\\shellex\\" + k, kPreviewClsid);
-            }
-        }
-    }
-    deleteTree(root, std::wstring(classes) + L"CLSID\\" + kClsid);
-    deleteTree(root, std::wstring(classes) + L"CLSID\\" + kPreviewClsid);
 
     // 4) context-menu convert verbs
     if (GetFileAttributesW(conv.c_str()) != INVALID_FILE_ATTRIBUTES) {
@@ -579,6 +590,7 @@ static void uninstall(bool& filesPending) {
     deleteOrSchedule(dst + L"PreviewBridgeShell.cs");
     deleteOrSchedule(dst + L"DesignCodecConverter.exe");
     deleteOrSchedule(dst + L"pdfium.dll");
+    deleteOrSchedule(dst + L"Uninstall-DesignCodec.exe");
     if (GetFileAttributesW((dst + L"DesignCodecShell.dll").c_str()) != INVALID_FILE_ATTRIBUTES)
         filesPending = true;
     RemoveDirectoryW(dst.c_str()); // succeeds only once empty
@@ -647,6 +659,7 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int) {
             g_allUsers
                 ? std::wstring(L"تم تثبيت DesignCodec لكل المستخدمين (صلاحيات مسؤول).\n\n")
                 : std::wstring(L"تم تثبيت DesignCodec لحسابك فقط (بدون صلاحيات مسؤول).\n\n");
+        msg +=
             L"الصيغ: PSD, PSB, AI, EPS, SVG — المعاينات في مستكشف الملفات، والتحويل من قائمة كليك يمين.\n\n"
             L"نُسخت ملفات البرنامج إلى مجلد دائم:\n" + installDir() +
             L"\nيمكنك حذف مجلد التحميل الآن، وسيستمر البرنامج في العمل بعد كل إعادة تشغيل تلقائياً.";
