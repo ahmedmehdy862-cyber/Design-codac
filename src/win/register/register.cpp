@@ -18,6 +18,31 @@
 #include <string.h>
 #include <string>
 
+// --silent: no dialogs (for unattended installs and automated tests). Every
+// message is appended to %TEMP%\DesignCodec-setup.log instead.
+static bool g_silent = false;
+static int dcMessageBox(HWND h, const wchar_t* text, const wchar_t* cap, UINT type) {
+    if (!g_silent) return MessageBoxW(h, text, cap, type);
+    wchar_t tmp[MAX_PATH] = {};
+    if (GetTempPathW(MAX_PATH - 40, tmp)) {
+        std::wstring f = std::wstring(tmp) + L"DesignCodec-setup.log";
+        HANDLE fh = CreateFileW(f.c_str(), FILE_APPEND_DATA, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr,
+                                OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+        if (fh != INVALID_HANDLE_VALUE) {
+            static const BYTE bom[] = {0xEF, 0xBB, 0xBF};
+            if (GetFileSize(fh, nullptr) == 0) { DWORD w; WriteFile(fh, bom, 3, &w, nullptr); }
+            std::wstring t = text; t += L"\r\n----\r\n";
+            int n = WideCharToMultiByte(CP_UTF8, 0, t.c_str(), -1, nullptr, 0, nullptr, nullptr);
+            std::string u(n > 0 ? n : 1, 0);
+            if (n > 0) WideCharToMultiByte(CP_UTF8, 0, t.c_str(), -1, &u[0], n, nullptr, nullptr);
+            DWORD w; WriteFile(fh, u.c_str(), (DWORD)(n > 1 ? n - 1 : 0), &w, nullptr);
+            CloseHandle(fh);
+        }
+    }
+    return (type & MB_YESNO) ? IDNO : IDOK;
+}
+#define MessageBoxW dcMessageBox
+
 // {7C4A9E21-6B3D-4F58-9A2E-1D8C5B0F3E47} - must match shell.cpp
 static const wchar_t* kClsid = L"{7C4A9E21-6B3D-4F58-9A2E-1D8C5B0F3E47}";
 static const wchar_t* kPreviewClsid = L"{7C4A9E22-6B3D-4F58-9A2E-1D8C5B0F3E47}";
@@ -591,6 +616,7 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int) {
     GetModuleFileNameW(nullptr, self, MAX_PATH);
     std::wstring name = self;
     for (auto& c : name) c = towlower(c);
+    g_silent = wcsstr(GetCommandLineW(), L"--silent") != nullptr;
     bool isUninstall = name.find(L"uninstall") != std::wstring::npos ||
                        wcsstr(GetCommandLineW(), L"--uninstall") != nullptr;
 
