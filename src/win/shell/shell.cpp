@@ -7,6 +7,7 @@
 #include <thumbcache.h>
 #include <new>
 #include <vector>
+#include <string>
 
 #include "../../common/decode.h"
 #include "../wicutil.h"
@@ -20,6 +21,25 @@ static const CLSID CLSID_DesignCodecPreview =
     {0x7c4a9e22, 0x6b3d, 0x4f58, {0x9a, 0x2e, 0x1d, 0x8c, 0x5b, 0xf0, 0x3e, 0x47}};
 
 static LONG g_locks = 0;
+
+// Diagnostics log: OFF by default. Enabled only when the file
+// %LocalAppData%\DesignCodec\debug.on exists; writes log.txt next to it.
+static void dcLog(const char* what, long a = 0, long b = 0) {
+    wchar_t base[MAX_PATH] = {};
+    DWORD n = GetEnvironmentVariableW(L"LOCALAPPDATA", base, MAX_PATH - 32);
+    if (!n || n >= MAX_PATH - 32) return;
+    std::wstring dir = std::wstring(base) + L"\\DesignCodec\\";
+    if (GetFileAttributesW((dir + L"debug.on").c_str()) == INVALID_FILE_ATTRIBUTES) return;
+    HANDLE h = CreateFileW((dir + L"log.txt").c_str(), FILE_APPEND_DATA, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                           nullptr, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (h == INVALID_HANDLE_VALUE) return;
+    SYSTEMTIME t; GetLocalTime(&t);
+    char line[256];
+    int len = wsprintfA(line, "%02d:%02d:%02d pid=%lu %s %ld %ld\r\n", t.wHour, t.wMinute, t.wSecond,
+                        GetCurrentProcessId(), what, a, b);
+    DWORD w; WriteFile(h, line, len, &w, nullptr);
+    CloseHandle(h);
+}
 
 // Shared: decode a full stream into a bitmap fitting maxDim. Mirrors the
 // thumbnail logic; hasAlpha reports whether the source carries transparency.
@@ -158,7 +178,8 @@ public:
 
         dc::Bitmap bmp;
         bool hasAlpha = false;
-        if (!decodeStream(m_stream, cx, bmp, hasAlpha)) return E_FAIL;
+        if (!decodeStream(m_stream, cx, bmp, hasAlpha)) { dcLog("thumb decode FAILED cx", (long)cx); return E_FAIL; }
+        dcLog("thumb ok cx", (long)cx, (long)bmp.w);
 
         HBITMAP hbmp = dcw::hbmp_from_bitmap(bmp, hasAlpha);
         if (!hbmp) return E_OUTOFMEMORY;

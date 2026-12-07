@@ -38,6 +38,12 @@ static const wchar_t* kBridgeExts[] = {
     L".cdr", L".idml", L".indd", L".afdesign", L".sketch", L".fig",
     L".xcf", L".dxf", L".dwg"
 };
+// Native flavor B binds only the formats Windows cannot preview itself, so
+// existing png/jpg/pdf handlers are never touched. Uninstall still walks the
+// full list so it can clean up after A or earlier builds.
+static const wchar_t* kNativeBindExts[] = {
+    L".psd", L".psb", L".ai", L".eps", L".svg"
+};
 static bool g_allUsers = false; // true when running elevated: register machine-wide like the classic codec installers
 
 static std::wstring moduleDir() {
@@ -264,9 +270,36 @@ static void deleteOrSchedule(const std::wstring& path) {
 }
 
 static HRESULT g_selfTestHr = E_FAIL;
+static HRESULT g_previewTestHr = E_FAIL;
+
+// Preview pane check: the handler must be creatable through COM and answer
+// IPreviewHandler + IInitializeWithStream. (No window is shown.)
+static HRESULT previewTest() {
+    HRESULT hr = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
+    bool inited = SUCCEEDED(hr);
+    if (!inited && hr != RPC_E_CHANGED_MODE) return hr;
+    CLSID clsid = {};
+#ifdef BRIDGE_MANAGED
+    hr = CLSIDFromString(kBridgePreviewClsid, &clsid);
+#else
+    hr = CLSIDFromString(kPreviewClsid, &clsid);
+#endif
+    IPreviewHandler* ph = nullptr;
+    if (SUCCEEDED(hr))
+        hr = CoCreateInstance(clsid, nullptr, CLSCTX_INPROC_SERVER, IID_IPreviewHandler, (void**)&ph);
+    if (SUCCEEDED(hr) && ph) {
+        IInitializeWithStream* init = nullptr;
+        hr = ph->QueryInterface(IID_IInitializeWithStream, (void**)&init);
+        if (init) init->Release();
+        ph->Release();
+    }
+    if (inited) CoUninitialize();
+    return hr;
+}
 
 static DWORD WINAPI selfTestThread(LPVOID) {
     g_selfTestHr = selfTest();
+    g_previewTestHr = previewTest();
     return 0;
 }
 
@@ -381,7 +414,11 @@ static bool install(bool& needsReboot) {
     setRegString(root, L"Software\\Microsoft\\Windows\\CurrentVersion\\Shell Extensions\\Approved",
         prevCls, prevName);
 
+#ifdef BRIDGE_MANAGED
     for (const wchar_t* ext : kBridgeExts) {
+#else
+    for (const wchar_t* ext : kNativeBindExts) {
+#endif
         HKEY hExt = nullptr;
         if (RegCreateKeyExW(root, (std::wstring(classes) + ext).c_str(), 0, nullptr, 0, KEY_WRITE, nullptr, &hExt, nullptr) == ERROR_SUCCESS) {
             DWORD zero = 0;
@@ -457,6 +494,7 @@ static bool install(bool& needsReboot) {
         CloseHandle(th);
     } else {
         g_selfTestHr = selfTest();
+        g_previewTestHr = previewTest();
     }
     return true;
 }
@@ -589,12 +627,20 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int) {
         if (needsReboot)
             msg += L"\n\n(كان هناك إصدار سابق قيد الاستخدام؛ سيُستبدل بعد إعادة تشغيل الجهاز مرة واحدة.)";
         if (SUCCEEDED(g_selfTestHr))
-            msg += L"\n\nالفحص الذاتي: يعمل ✅";
+            msg += L"\n\nفحص المصغرات: يعمل ✅";
         else {
             wchar_t code[64] = {};
             _snwprintf_s(code, 64, L"0x%08X", (unsigned)g_selfTestHr);
             msg += std::wstring(L"\n\nتنبيه: فشل الفحص الذاتي (") + code + L"). أرسل هذا الكود للدعم.";
         }
+        if (SUCCEEDED(g_previewTestHr))
+            msg += L"\nفحص نافذة المعاينة: يعمل ✅";
+        else {
+            wchar_t code[64] = {};
+            _snwprintf_s(code, 64, L"0x%08X", (unsigned)g_previewTestHr);
+            msg += std::wstring(L"\nتنبيه: فشل فحص نافذة المعاينة (") + code + L").";
+        }
+        msg += L"\n(الفحوصات لا تثبت أن Explorer سيعرض كل الملفات؛ جرّب ملفاتك بعد إعادة تشغيل Explorer.)";
         MessageBoxW(nullptr, msg.c_str(), L"DesignCodec", MB_ICONINFORMATION);
         offerExplorerRestart();
         return 0;
